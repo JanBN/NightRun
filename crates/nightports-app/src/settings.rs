@@ -27,6 +27,8 @@ pub struct AppSettings {
     pub global_hotkey_enabled: bool,
     pub global_hotkey: String,
     pub mini_hud_mode: bool,
+    #[serde(default)]
+    pub auto_mini_hud: bool,
     pub mini_hud_always_on_top: bool,
     pub pinned_ports: HashSet<u16>,
     pub window_size: Option<[f32; 2]>,
@@ -54,6 +56,7 @@ impl Default for AppSettings {
             global_hotkey_enabled: true,
             global_hotkey: "Ctrl+Alt+P".to_string(),
             mini_hud_mode: false,
+            auto_mini_hud: false,
             mini_hud_always_on_top: true,
             pinned_ports,
             window_size: None,
@@ -394,6 +397,14 @@ pub fn render_settings_modal(
                                 if settings.mini_hud_mode {
                                     modal.open = false;
                                 }
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Auto Mini-HUD when minimized or in background");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.checkbox(&mut settings.auto_mini_hud, "").changed() {
+                                settings.save();
                             }
                         });
                     });

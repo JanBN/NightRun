@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod command_palette;
+mod auto_hud;
 mod dialogs;
 mod fonts;
 mod history_view;
@@ -99,6 +100,7 @@ pub struct NightPortsApp {
     pub mini_hud_applied: bool,
     pub mini_hud_state: mini_hud::MiniHudState,
     pub mini_hud_sync_frames: u8,
+    pub auto_hud: auto_hud::AutoHudWatcher,
     pub services: Vec<DevServiceConfig>,
     pub service_mgr: ServiceManager,
     pub services_ui: ServicesUiState,
@@ -198,6 +200,7 @@ impl NightPortsApp {
             mini_hud_applied: !mini_hud_start,
             mini_hud_state: mini_hud::MiniHudState::default(),
             mini_hud_sync_frames: 0,
+            auto_hud: auto_hud::AutoHudWatcher::new(),
             services,
             service_mgr: ServiceManager::new(),
             services_ui: ServicesUiState::with_view(services_view_cfg),

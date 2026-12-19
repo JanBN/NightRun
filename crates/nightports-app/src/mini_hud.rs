@@ -7,7 +7,7 @@
 //!   plus any services the user pinned (dimmed, with a Start button when stopped).
 //! - "Choose" mode: tick the services that should always be listed in the HUD.
 //! - A clear "Full" button restores the main window.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
@@ -83,13 +83,53 @@ struct RowInfo<'a> {
     exit_code: Option<i32>,
 }
 
+#[derive(Clone)]
+pub struct HudServiceStatus {
+    pub state: DevServiceState,
+    pub uptime_display: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+pub trait ServiceStatusLookup {
+    fn hud_state(&self, id: &str) -> DevServiceState;
+    fn hud_uptime_display(&self, id: &str) -> Option<String>;
+    fn hud_exit_code(&self, id: &str) -> Option<i32>;
+}
+
+impl ServiceStatusLookup for ServiceManager {
+    fn hud_state(&self, id: &str) -> DevServiceState {
+        self.state(id)
+    }
+
+    fn hud_uptime_display(&self, id: &str) -> Option<String> {
+        self.runtime(id).and_then(|r| r.uptime_display())
+    }
+
+    fn hud_exit_code(&self, id: &str) -> Option<i32> {
+        self.runtime(id).and_then(|r| r.exit_code)
+    }
+}
+
+impl ServiceStatusLookup for HashMap<String, HudServiceStatus> {
+    fn hud_state(&self, id: &str) -> DevServiceState {
+        self.get(id).map(|s| s.state).unwrap_or(DevServiceState::Stopped)
+    }
+
+    fn hud_uptime_display(&self, id: &str) -> Option<String> {
+        self.get(id).and_then(|s| s.uptime_display.clone())
+    }
+
+    fn hud_exit_code(&self, id: &str) -> Option<i32> {
+        self.get(id).and_then(|s| s.exit_code)
+    }
+}
+
 fn row_info<'a>(
     svc: &'a DevServiceConfig,
     snapshot: &PortSnapshot,
-    service_mgr: &ServiceManager,
+    service_mgr: &impl ServiceStatusLookup,
 ) -> RowInfo<'a> {
-    let st = service_mgr.state(&svc.id);
-    let rt = service_mgr.runtime(&svc.id);
+    let st = service_mgr.hud_state(&svc.id);
     let listening = svc.expected_port.and_then(|port| {
         snapshot
             .entries
@@ -102,12 +142,12 @@ fn row_info<'a>(
         port_live: listening.is_some(),
         mem_mb: listening.map(|e| e.memory_mb).filter(|m| *m > 0.0),
         uptime: if st == DevServiceState::Running {
-            rt.and_then(|r| r.uptime_display())
+            service_mgr.hud_uptime_display(&svc.id)
         } else {
             None
         },
         exit_code: if st == DevServiceState::Crashed {
-            rt.and_then(|r| r.exit_code)
+            service_mgr.hud_exit_code(&svc.id)
         } else {
             None
         },
@@ -119,7 +159,7 @@ fn row_info<'a>(
 fn visible_services<'a>(
     services: &'a [DevServiceConfig],
     snapshot: &PortSnapshot,
-    service_mgr: &ServiceManager,
+    service_mgr: &impl ServiceStatusLookup,
     stopped_in_hud: &HashSet<String>,
 ) -> Vec<RowInfo<'a>> {
     let mut rows: Vec<RowInfo<'a>> = services
@@ -141,14 +181,14 @@ fn visible_services<'a>(
 
 fn compute_overall_status(
     services: &[DevServiceConfig],
-    service_mgr: &ServiceManager,
+    service_mgr: &impl ServiceStatusLookup,
 ) -> (OverallStatus, usize) {
     let mut building = false;
     let mut crashed = false;
     let mut running_count = 0usize;
 
     for svc in services {
-        match service_mgr.state(&svc.id) {
+        match service_mgr.hud_state(&svc.id) {
             DevServiceState::Starting | DevServiceState::Restarting => building = true,
             DevServiceState::Crashed => crashed = true,
             DevServiceState::Running => running_count += 1,
@@ -168,10 +208,10 @@ fn compute_overall_status(
     (status, running_count)
 }
 
-fn summary_text(services: &[DevServiceConfig], service_mgr: &ServiceManager) -> String {
+fn summary_text(services: &[DevServiceConfig], service_mgr: &impl ServiceStatusLookup) -> String {
     let (mut running, mut starting, mut failed) = (0, 0, 0);
     for svc in services {
-        match service_mgr.state(&svc.id) {
+        match service_mgr.hud_state(&svc.id) {
             DevServiceState::Running => running += 1,
             DevServiceState::Starting | DevServiceState::Restarting => starting += 1,
             DevServiceState::Crashed => failed += 1,
@@ -305,7 +345,7 @@ pub fn show(
     state: &mut MiniHudState,
     snapshot: &PortSnapshot,
     services: &[DevServiceConfig],
-    service_mgr: &ServiceManager,
+    service_mgr: &impl ServiceStatusLookup,
     pinned_ports: &HashSet<u16>,
     actions: &mut Vec<MiniHudAction>,
 ) {
@@ -369,7 +409,7 @@ fn show_collapsed(
     overall: OverallStatus,
     running_count: usize,
     services: &[DevServiceConfig],
-    service_mgr: &ServiceManager,
+    service_mgr: &impl ServiceStatusLookup,
     p: &Palette,
     ctx: &egui::Context,
     actions: &mut Vec<MiniHudAction>,
@@ -449,7 +489,7 @@ fn show_collapsed(
 
             let names: Vec<&str> = services
                 .iter()
-                .filter(|s| service_mgr.state(&s.id) != DevServiceState::Stopped)
+                .filter(|s| service_mgr.hud_state(&s.id) != DevServiceState::Stopped)
                 .map(|s| s.name.as_str())
                 .take(6)
                 .collect();
@@ -499,7 +539,7 @@ fn show_expanded(
     snapshot: &PortSnapshot,
     services: &[DevServiceConfig],
     rows: &[RowInfo],
-    service_mgr: &ServiceManager,
+    service_mgr: &impl ServiceStatusLookup,
     pinned_ports: &HashSet<u16>,
     p: &Palette,
     ctx: &egui::Context,

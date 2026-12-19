@@ -155,67 +155,14 @@ impl NightPortsApp {
                 &self.filter.pinned_ports,
                 &mut hud_actions,
             );
-            for act in hud_actions {
-                match act {
-                    MiniHudAction::ExitMiniHud => {
-                        self.settings.mini_hud_mode = false;
-                        self.settings.save();
-                        self.apply_mini_hud_viewport(&ctx);
-                    }
-                    MiniHudAction::StartService(id) => {
-                        if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
-                            match self.service_mgr.start_or_reuse_run(&cfg, &self.snapshot) {
-                                Ok(run_id) => {
-                                    self.services_ui.active_run_id = Some(run_id);
-                                    self.toast(false, format!("Started '{}'.", cfg.name));
-                                }
-                                Err(e) => self.toast(true, e),
-                            }
-                        }
-                    }
-                    MiniHudAction::OpenService(id) => {
-                        self.settings.mini_hud_mode = false;
-                        self.settings.save();
-                        self.apply_mini_hud_viewport(&ctx);
-                        self.active_view = ActiveView::Services;
-                        self.services_ui.ports_tab_active = false;
-                        self.services_ui.history_tab_active = false;
-                        self.services_ui.ram_tab_active = false;
-                        self.services_ui.selected_id = Some(id);
-                    }
-                    MiniHudAction::StopService(id) => {
-                        self.service_mgr.stop(&id, &self.snapshot);
-                    }
-                    MiniHudAction::StopAll => {
-                        let active_ids: Vec<String> = self
-                            .service_mgr
-                            .runs
-                            .iter()
-                            .filter(|r| r.is_active())
-                            .map(|r| r.service_id.clone())
-                            .collect();
-                        for id in active_ids {
-                            self.service_mgr.stop(&id, &self.snapshot);
-                        }
-                    }
-                    MiniHudAction::RestartService(id) => {
-                        if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
-                            match self.service_mgr.restart_latest_run(&cfg, &self.snapshot) {
-                                Ok(run_id) => {
-                                    self.services_ui.active_run_id = Some(run_id);
-                                    self.toast(false, format!("Restarted '{}'.", cfg.name));
-                                }
-                                Err(e) => self.toast(true, e),
-                            }
-                        }
-                    }
-                }
-            }
+            self.handle_mini_hud_actions(&ctx, hud_actions, false);
             if self.service_mgr.running_count() > 0 {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
             return;
         }
+
+        self.update_auto_hud(&ctx);
 
         self.handle_wheel_zoom(&ctx);
         self.handle_shortcuts(&ctx);
@@ -468,13 +415,25 @@ impl NightPortsApp {
                     apply_current_theme(&ctx, &self.settings);
                 }
 
-                if widgets::icon_button(
+                let auto_hud_on = self.settings.auto_mini_hud;
+                let hud_tip = if auto_hud_on {
+                    "Auto Mini-HUD: ON (shows HUD when minimized or in background). Click to turn off; right-click to open Mini-HUD now."
+                } else {
+                    "Auto Mini-HUD: OFF (click to enable when minimized or in background; right-click to open Mini-HUD now)"
+                };
+                let hud_resp = widgets::icon_button_tinted(
                     ui,
                     Icon::MiniHud,
-                    "Switch to compact Mini-HUD mode",
-                )
-                .clicked()
-                {
+                    hud_tip,
+                    None,
+                    auto_hud_on,
+                );
+                if hud_resp.clicked() {
+                    self.settings.auto_mini_hud = !self.settings.auto_mini_hud;
+                    self.settings.save();
+                    self.auto_hud.set_enabled(self.settings.auto_mini_hud);
+                } else if hud_resp.secondary_clicked() {
+                    self.auto_hud.set_enabled(false);
                     self.settings.mini_hud_mode = true;
                     self.settings.save();
                     self.apply_mini_hud_viewport(&ctx);
@@ -2205,6 +2164,231 @@ impl NightPortsApp {
                 &self.services,
                 &existing_groups,
             ));
+        }
+    }
+
+    fn update_auto_hud(&mut self, ctx: &egui::Context) {
+        self.auto_hud.ensure_started(ctx);
+        let enabled = self.settings.auto_mini_hud && !self.settings.mini_hud_mode;
+        self.auto_hud.set_enabled(enabled);
+        if !enabled {
+            return;
+        }
+
+        let mut pending = Vec::new();
+        let initial_visible = if let Ok(mut s) = self.auto_hud.shared.lock() {
+            s.snapshot = self.snapshot.clone();
+            s.services = self.services.clone();
+            s.pinned_ports = self.filter.pinned_ports.clone();
+            s.running_count = self.service_mgr.running_count();
+            s.service_statuses.clear();
+            for svc in &self.services {
+                let st = self.service_mgr.state(&svc.id);
+                let rt = self.service_mgr.runtime(&svc.id);
+                s.service_statuses.insert(
+                    svc.id.clone(),
+                    mini_hud::HudServiceStatus {
+                        state: st,
+                        uptime_display: rt.and_then(|r| r.uptime_display()),
+                        exit_code: rt.and_then(|r| r.exit_code),
+                    },
+                );
+            }
+            std::mem::swap(&mut pending, &mut s.pending_actions);
+            s.visible
+        } else {
+            false
+        };
+
+        if !pending.is_empty() {
+            self.handle_mini_hud_actions(ctx, pending, true);
+        }
+
+        let hud_id = crate::auto_hud::auto_hud_viewport_id();
+        let mut builder = egui::ViewportBuilder::default()
+            .with_visible(initial_visible)
+            .with_inner_size(mini_hud::MINI_HUD_ICON_SIZE)
+            .with_min_inner_size(mini_hud::MINI_HUD_ICON_SIZE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_title("NightPorts HUD");
+        if self.settings.mini_hud_always_on_top {
+            builder = builder.with_always_on_top();
+        }
+
+        let shared = std::sync::Arc::clone(&self.auto_hud.shared);
+        let root_ctx = ctx.clone();
+
+        ctx.show_viewport_deferred(hud_id, builder, move |hud_ctx, _class| {
+            let mut local_actions = Vec::new();
+            let mut is_visible = false;
+            let mut running_count = 0;
+
+            if let Ok(mut s) = shared.lock() {
+                if hud_ctx.input(|i| i.viewport().close_requested()) {
+                    s.visible = false;
+                    hud_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    return;
+                }
+                is_visible = s.visible;
+                running_count = s.running_count;
+                if !is_visible {
+                    return;
+                }
+                if s.sync_frames > 0 {
+                    s.sync_frames -= 1;
+                    if let Some(sz) = s.hud_state.last_applied_size {
+                        hud_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            sz[0], sz[1],
+                        )));
+                    }
+                    hud_ctx.request_repaint();
+                }
+
+                let crate::auto_hud::AutoHudShared {
+                    hud_state,
+                    snapshot,
+                    services,
+                    service_statuses,
+                    pinned_ports,
+                    ..
+                } = &mut *s;
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(hud_ctx, |hud_ui| {
+                        mini_hud::show(
+                            hud_ui,
+                            hud_state,
+                            snapshot,
+                            services,
+                            service_statuses,
+                            pinned_ports,
+                            &mut local_actions,
+                        );
+                    });
+
+                let mut should_restore_root = false;
+                for act in &local_actions {
+                    if matches!(
+                        act,
+                        MiniHudAction::ExitMiniHud | MiniHudAction::OpenService(_)
+                    ) {
+                        should_restore_root = true;
+                    }
+                }
+                s.pending_actions.extend(local_actions);
+                if should_restore_root {
+                    s.visible = false;
+                    let root_hwnd = s.root_hwnd;
+                    hud_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    crate::auto_hud::restore_hwnd(root_hwnd);
+                    hud_ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportCommand::Minimized(false),
+                    );
+                    hud_ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportCommand::Focus,
+                    );
+                }
+            }
+
+            if is_visible && running_count > 0 {
+                hud_ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            if !is_visible {
+                root_ctx.request_repaint();
+            }
+        });
+    }
+
+    fn handle_mini_hud_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<MiniHudAction>,
+        is_auto_hud: bool,
+    ) {
+        for act in actions {
+            match act {
+                MiniHudAction::ExitMiniHud => {
+                    if is_auto_hud {
+                        self.auto_hud.restore_root_window();
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Minimized(false),
+                        );
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Focus,
+                        );
+                    } else {
+                        self.settings.mini_hud_mode = false;
+                        self.settings.save();
+                        self.apply_mini_hud_viewport(ctx);
+                    }
+                }
+                MiniHudAction::StartService(id) => {
+                    if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
+                        match self.service_mgr.start_or_reuse_run(&cfg, &self.snapshot) {
+                            Ok(run_id) => {
+                                self.services_ui.active_run_id = Some(run_id);
+                                self.toast(false, format!("Started '{}'.", cfg.name));
+                            }
+                            Err(e) => self.toast(true, e),
+                        }
+                    }
+                }
+                MiniHudAction::OpenService(id) => {
+                    if is_auto_hud {
+                        self.auto_hud.restore_root_window();
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Minimized(false),
+                        );
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Focus,
+                        );
+                    } else {
+                        self.settings.mini_hud_mode = false;
+                        self.settings.save();
+                        self.apply_mini_hud_viewport(ctx);
+                    }
+                    self.active_view = ActiveView::Services;
+                    self.services_ui.ports_tab_active = false;
+                    self.services_ui.history_tab_active = false;
+                    self.services_ui.ram_tab_active = false;
+                    self.services_ui.selected_id = Some(id);
+                }
+                MiniHudAction::StopService(id) => {
+                    self.service_mgr.stop(&id, &self.snapshot);
+                }
+                MiniHudAction::StopAll => {
+                    let active_ids: Vec<String> = self
+                        .service_mgr
+                        .runs
+                        .iter()
+                        .filter(|r| r.is_active())
+                        .map(|r| r.service_id.clone())
+                        .collect();
+                    for id in active_ids {
+                        self.service_mgr.stop(&id, &self.snapshot);
+                    }
+                }
+                MiniHudAction::RestartService(id) => {
+                    if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
+                        match self.service_mgr.restart_latest_run(&cfg, &self.snapshot) {
+                            Ok(run_id) => {
+                                self.services_ui.active_run_id = Some(run_id);
+                                self.toast(false, format!("Restarted '{}'.", cfg.name));
+                            }
+                            Err(e) => self.toast(true, e),
+                        }
+                    }
+                }
+            }
         }
     }
 }
