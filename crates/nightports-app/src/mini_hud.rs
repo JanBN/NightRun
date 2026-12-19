@@ -22,7 +22,7 @@ use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 
-pub const MINI_HUD_ICON_SIZE: [f32; 2] = [52.0, 52.0];
+pub const MINI_HUD_ICON_SIZE: [f32; 2] = [38.0, 38.0];
 pub const MINI_HUD_EXPANDED_WIDTH: f32 = 360.0;
 const COLLAPSE_GRACE: Duration = Duration::from_millis(450);
 
@@ -457,32 +457,32 @@ fn show_collapsed(
 
             match overall {
                 OverallStatus::Building => {
-                    paint_spinner(painter, c, 14.0, 2.4, accent, t, 5.2);
-                    painter.circle_filled(c, 4.0, accent);
+                    paint_spinner(painter, c, 10.5, 2.0, accent, t, 5.2);
+                    painter.circle_filled(c, 3.0, accent);
                 }
                 OverallStatus::Running => {
-                    painter.circle_filled(c, 13.0, accent.gamma_multiply(0.18));
-                    painter.circle_stroke(c, 13.0, Stroke::new(1.5, accent.gamma_multiply(0.55)));
-                    painter.circle_filled(c, 5.2, accent);
+                    painter.circle_filled(c, 9.5, accent.gamma_multiply(0.18));
+                    painter.circle_stroke(c, 9.5, Stroke::new(1.4, accent.gamma_multiply(0.55)));
+                    painter.circle_filled(c, 4.0, accent);
                     if running_count > 1 {
-                        let badge_c = pos2(rect.right() - 10.0, rect.top() + 10.0);
-                        painter.circle_filled(badge_c, 7.0, accent);
+                        let badge_c = pos2(rect.right() - 8.0, rect.top() + 8.0);
+                        painter.circle_filled(badge_c, 5.5, accent);
                         painter.text(
                             badge_c,
                             Align2::CENTER_CENTER,
                             format!("{running_count}"),
-                            semibold(9.5),
+                            semibold(8.0),
                             Color32::from_rgb(12, 16, 14),
                         );
                     }
                 }
                 OverallStatus::Crashed => {
-                    painter.circle_filled(c, 13.0, accent.gamma_multiply(0.18));
-                    painter.circle_stroke(c, 13.0, Stroke::new(1.6, accent));
-                    painter.text(c, Align2::CENTER_CENTER, "!", semibold(16.0), accent);
+                    painter.circle_filled(c, 9.5, accent.gamma_multiply(0.18));
+                    painter.circle_stroke(c, 9.5, Stroke::new(1.5, accent));
+                    painter.text(c, Align2::CENTER_CENTER, "!", semibold(13.0), accent);
                 }
                 OverallStatus::Idle => {
-                    let glyph_rect = Rect::from_center_size(c, vec2(18.0, 18.0));
+                    let glyph_rect = Rect::from_center_size(c, vec2(14.0, 14.0));
                     widgets::paint_icon(painter, glyph_rect, Icon::Play, p.text_dim);
                 }
             }

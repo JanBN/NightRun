@@ -3,14 +3,16 @@
 //! Uses a secondary deferred egui viewport so the HUD stays alive and
 //! interactive even when the main window is minimized on Windows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nightports_core::model::{DevServiceConfig, PortSnapshot};
+use nightports_core::services::ServiceManager;
 
-use crate::mini_hud::{HudServiceStatus, MiniHudAction, MiniHudState};
+use crate::mini_hud::{MiniHudAction, MiniHudState};
 
 pub const AUTO_HUD_VIEWPORT_STR: &str = "nightports_auto_hud";
 
@@ -25,9 +27,11 @@ pub struct AutoHudShared {
     pub sync_frames: u8,
     pub hud_state: MiniHudState,
     pub snapshot: PortSnapshot,
+    pub hud_drained_snapshot: Option<PortSnapshot>,
     pub services: Vec<DevServiceConfig>,
-    pub service_statuses: HashMap<String, HudServiceStatus>,
     pub pinned_ports: HashSet<u16>,
+    pub service_mgr: Option<Arc<Mutex<ServiceManager>>>,
+    pub scan_rx: Option<Arc<Mutex<Receiver<PortSnapshot>>>>,
     pub pending_actions: Vec<MiniHudAction>,
     pub running_count: usize,
 }

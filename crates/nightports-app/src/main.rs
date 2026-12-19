@@ -27,6 +27,7 @@ mod widgets;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,13 +103,13 @@ pub struct NightPortsApp {
     pub mini_hud_sync_frames: u8,
     pub auto_hud: auto_hud::AutoHudWatcher,
     pub services: Vec<DevServiceConfig>,
-    pub service_mgr: ServiceManager,
+    pub service_mgr: Arc<Mutex<ServiceManager>>,
     pub services_ui: ServicesUiState,
     pub toasts: Vec<(Instant, bool, String)>,
     pub brand_icon: Option<egui::TextureHandle>,
     pub last_geom_save: Instant,
     scan_tx: Sender<ScanCmd>,
-    scan_rx: Receiver<PortSnapshot>,
+    scan_rx: Arc<Mutex<Receiver<PortSnapshot>>>,
 }
 
 impl NightPortsApp {
@@ -170,6 +171,14 @@ impl NightPortsApp {
         let saved_full_window_size = settings.window_size;
         let mini_hud_start = settings.mini_hud_mode;
 
+        let service_mgr = Arc::new(Mutex::new(ServiceManager::new()));
+        let scan_rx = Arc::new(Mutex::new(snap_rx));
+        let auto_hud = auto_hud::AutoHudWatcher::new();
+        if let Ok(mut s) = auto_hud.shared.lock() {
+            s.service_mgr = Some(Arc::clone(&service_mgr));
+            s.scan_rx = Some(Arc::clone(&scan_rx));
+        }
+
         Self {
             ctx: ctx.clone(),
             settings,
@@ -200,20 +209,30 @@ impl NightPortsApp {
             mini_hud_applied: !mini_hud_start,
             mini_hud_state: mini_hud::MiniHudState::default(),
             mini_hud_sync_frames: 0,
-            auto_hud: auto_hud::AutoHudWatcher::new(),
+            auto_hud,
             services,
-            service_mgr: ServiceManager::new(),
+            service_mgr,
             services_ui: ServicesUiState::with_view(services_view_cfg),
             toasts: Vec::new(),
             brand_icon: load_brand_texture(ctx),
             last_geom_save: Instant::now(),
             scan_tx: cmd_tx,
-            scan_rx: snap_rx,
+            scan_rx,
         }
     }
 
     pub fn poll_background(&mut self, _ctx: &egui::Context) {
-        while let Ok(mut next) = self.scan_rx.try_recv() {
+        if let Ok(mut s) = self.auto_hud.shared.lock()
+            && let Some(hud_snap) = s.hud_drained_snapshot.take()
+        {
+            self.snapshot = hud_snap;
+        }
+        let received: Vec<PortSnapshot> = if let Ok(rx) = self.scan_rx.lock() {
+            rx.try_iter().collect()
+        } else {
+            Vec::new()
+        };
+        for mut next in received {
             let now_ms = chrono::Local::now().timestamp_millis();
             let prev = if self.snapshot.scanned_at.is_some() {
                 Some(&self.snapshot)
@@ -254,7 +273,9 @@ impl NightPortsApp {
             self.snapshot = next;
         }
 
-        self.service_mgr.poll(&self.services, &self.snapshot);
+        if let Ok(mut mgr) = self.service_mgr.lock() {
+            mgr.poll(&self.services, &self.snapshot);
+        }
 
         if self.hotkey_mgr.poll_triggered() {
             // In Mini-HUD mode the hotkey switches straight to the full view.
@@ -397,7 +418,9 @@ impl eframe::App for NightPortsApp {
 impl Drop for NightPortsApp {
     fn drop(&mut self) {
         let _ = self.scan_tx.send(ScanCmd::Shutdown);
-        self.service_mgr.stop_all(&self.snapshot);
+        if let Ok(mut mgr) = self.service_mgr.lock() {
+            mgr.stop_all(&self.snapshot);
+        }
     }
 }
 
