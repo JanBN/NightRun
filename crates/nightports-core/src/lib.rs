@@ -2,6 +2,7 @@
 //! dev/system classification, filtering/sorting, Dev Services runner, config persistence, and export.
 pub mod classify;
 pub mod config;
+pub mod discovery;
 pub mod export;
 pub mod filter;
 pub mod model;

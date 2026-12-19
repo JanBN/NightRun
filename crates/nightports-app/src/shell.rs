@@ -6,13 +6,19 @@ use egui::{Align2, Color32, Frame, Key, Margin, Modifiers, RichText, Sense, Stro
 use nightports_core::config;
 use nightports_core::export;
 use nightports_core::filter;
-use nightports_core::model::{PortEntry, PortKey, ProtoFilter, RefreshInterval};
+use nightports_core::model::{
+    PortEntry, PortKey, ProtoFilter, RefreshInterval, ServiceGroupMeta, new_id,
+};
 use nightports_core::tree;
 
 use crate::command_palette::{self, CommandAction, CommandPalette, PaletteResult};
-use crate::dialogs::{self, ConfirmKillDialog, ConfirmKillResult, ServiceDialog, ServiceDialogResult};
+use crate::dialogs::{
+    self, ConfirmKillDialog, ConfirmKillResult, GroupDialog, GroupDialogResult, ServiceDialog,
+    ServiceDialogResult,
+};
 use crate::fonts::semibold;
 use crate::history_view;
+use crate::import_dialog::{self, ImportDialog, ImportDialogResult};
 use crate::inspector::{self, InspectorAction};
 use crate::ports_view::{self, PortsAction};
 use crate::quick_open::{self, QuickOpen, QuickPick};
@@ -37,7 +43,9 @@ impl NightPortsApp {
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
+        self.handle_wheel_zoom(&ctx);
         self.handle_shortcuts(&ctx);
+        self.handle_os_file_drops(&ctx);
 
         let p = Palette::of(ui);
 
@@ -169,49 +177,36 @@ impl NightPortsApp {
             );
             ui.add_space(6.0);
 
-            // View switcher pills
-            let views = [
-                (ActiveView::Ports, "Ports"),
-                (ActiveView::Services, "Services"),
-                (ActiveView::History, "History"),
-            ];
-            for (v, lbl) in views {
-                let active = !self.theme_browser.open && self.active_view == v;
-                let text = if v == ActiveView::Services {
-                    let run = self.service_mgr.running_count();
-                    if run > 0 {
-                        format!("{lbl} ({run})")
-                    } else {
-                        lbl.to_string()
+            let view_label = if self.theme_browser.open {
+                "Themes".to_string()
+            } else {
+                match self.active_view {
+                    ActiveView::Ports => "Ports".to_string(),
+                    ActiveView::Services => {
+                        let run = self.service_mgr.running_count();
+                        if run > 0 {
+                            format!("Services · {run} running")
+                        } else {
+                            "Services".to_string()
+                        }
                     }
-                } else {
-                    lbl.to_string()
-                };
-                if widgets::filter_chip(ui, &text, active, Some(p.accent)).clicked() {
-                    self.active_view = v;
-                    if self.theme_browser.open {
-                        self.close_themes_browser(&ctx);
-                    }
+                    ActiveView::History => "History".to_string(),
                 }
-            }
+            };
+            ui.label(
+                RichText::new("·")
+                    .size(TextSize::MD)
+                    .color(p.text_dim.gamma_multiply(0.6)),
+            );
+            ui.label(
+                RichText::new(view_label)
+                    .size(TextSize::SM)
+                    .color(p.text_dim),
+            );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                if widgets::icon_button(ui, Icon::Settings, "Settings").clicked() {
-                    self.settings_modal.open = !self.settings_modal.open;
-                }
-                if widgets::icon_button(ui, Icon::Command, "Command Palette (Ctrl+K)").clicked() {
-                    self.command_palette = Some(CommandPalette::default());
-                }
-                if widgets::icon_button(ui, Icon::Theme, "Select Color Theme (Ctrl+K Ctrl+T)").clicked()
-                {
-                    let active_id = match ctx.theme() {
-                        egui::Theme::Dark => self.settings.dark_theme_id.clone(),
-                        egui::Theme::Light => self.settings.light_theme_id.clone(),
-                    };
-                    self.theme_picker = Some(ThemePicker::open(&self.theme_browser.installed, active_id));
-                }
                 let mode_icon = match self.settings.theme_mode {
                     ThemeMode::Dark => Icon::Moon,
                     ThemeMode::Light => Icon::Sun,
@@ -290,8 +285,8 @@ impl NightPortsApp {
             ui.spacing_mut().item_spacing.y = 6.0;
 
             let items = [
-                (ActiveView::Ports, Icon::Network, "Ports Table (Ctrl+1)"),
-                (ActiveView::Services, Icon::Server, "Dev Services (Ctrl+2)"),
+                (ActiveView::Services, Icon::Server, "Dev Services (Ctrl+1)"),
+                (ActiveView::Ports, Icon::Network, "Ports Table (Ctrl+2)"),
                 (ActiveView::History, Icon::History, "Session History (Ctrl+3)"),
             ];
             for (view, icon, tip) in items {
@@ -417,6 +412,34 @@ impl NightPortsApp {
         });
     }
 
+    /// UI Zoom with Ctrl + MouseWheel (0.5% per step).
+    fn handle_wheel_zoom(&mut self, ctx: &egui::Context) {
+        let wheel_steps: f32 = ctx.input_mut(|i| {
+            let mut steps = 0.0f32;
+            i.events.retain(|ev| {
+                if let egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } = ev
+                    && modifiers.command
+                    && delta.y != 0.0
+                {
+                    steps += delta.y.signum();
+                    return false;
+                }
+                true
+            });
+            if steps != 0.0 {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            }
+            steps
+        });
+        if wheel_steps != 0.0 {
+            let next = (self.settings.ui_scale + wheel_steps * 0.005).clamp(0.80, 1.50);
+            self.settings.set_ui_scale(next);
+            ctx.set_zoom_factor(self.settings.ui_scale);
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Expire Ctrl+K chord after 1.5s.
         if let Some(until) = self.chord_k_until
@@ -447,15 +470,15 @@ impl NightPortsApp {
         });
         if zoom_in {
             self.settings.set_ui_scale(self.settings.ui_scale + 0.05);
-            apply_current_theme(ctx, &self.settings);
+            ctx.set_zoom_factor(self.settings.ui_scale);
         }
         if zoom_out {
             self.settings.set_ui_scale(self.settings.ui_scale - 0.05);
-            apply_current_theme(ctx, &self.settings);
+            ctx.set_zoom_factor(self.settings.ui_scale);
         }
         if zoom_reset {
             self.settings.set_ui_scale(1.0);
-            apply_current_theme(ctx, &self.settings);
+            ctx.set_zoom_factor(self.settings.ui_scale);
         }
 
         // Command palette / Quick open
@@ -503,10 +526,10 @@ impl NightPortsApp {
             self.settings.save();
         }
         if v1 {
-            self.active_view = ActiveView::Ports;
+            self.active_view = ActiveView::Services;
         }
         if v2 {
-            self.active_view = ActiveView::Services;
+            self.active_view = ActiveView::Ports;
         }
         if v3 {
             self.active_view = ActiveView::History;
@@ -655,21 +678,95 @@ impl NightPortsApp {
                 ServicesAction::AddNew => {
                     self.service_dialog = Some(ServiceDialog::new_empty());
                 }
+                ServicesAction::AddNewInGroup(group) => {
+                    self.service_dialog = Some(ServiceDialog::new_in_group(&group));
+                }
+                ServicesAction::ImportFolder => {
+                    self.open_import_folder_picker(ctx);
+                }
                 ServicesAction::Edit(id) => {
                     if let Some(svc) = self.services.iter().find(|s| s.id == id) {
                         self.service_dialog = Some(ServiceDialog::from_config(svc));
                     }
                 }
+                ServicesAction::Duplicate(id) => {
+                    if let Some(orig) = self.services.iter().find(|s| s.id == id).cloned() {
+                        let mut copy = orig;
+                        copy.id = new_id("svc");
+                        copy.name = format!("{} (copy)", copy.name);
+                        let new_id_val = copy.id.clone();
+                        self.services.push(copy);
+                        self.services_ui.selected_id = Some(new_id_val);
+                        if let Err(e) = config::save_services(&self.services) {
+                            self.toast(true, format!("Failed to save: {e}"));
+                        } else {
+                            self.toast(false, "Duplicated service.");
+                        }
+                    }
+                }
+                ServicesAction::TogglePin(id) => {
+                    if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
+                        svc.pinned = !svc.pinned;
+                        let _ = config::save_services(&self.services);
+                    }
+                }
+                ServicesAction::MoveToGroup { id, group } => {
+                    let target = group.trim().to_string();
+                    if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
+                        svc.group = if target == "Ungrouped" {
+                            String::new()
+                        } else {
+                            target.clone()
+                        };
+                        if !self.services_ui.view.group_order.contains(&target) && target != "Ungrouped" {
+                            self.services_ui.view.group_order.push(target.clone());
+                            let _ = config::save_services_view(&self.services_ui.view);
+                        }
+                        if let Err(e) = config::save_services(&self.services) {
+                            self.toast(true, format!("Failed to save: {e}"));
+                        }
+                    }
+                }
+                ServicesAction::MoveRelative {
+                    id,
+                    target_id,
+                    after,
+                    target_group,
+                } => {
+                    if let Some(from_idx) = self.services.iter().position(|s| s.id == id) {
+                        let mut item = self.services.remove(from_idx);
+                        if let Some(g) = target_group {
+                            item.group = if g == "Ungrouped" { String::new() } else { g };
+                        }
+                        let to_idx = self
+                            .services
+                            .iter()
+                            .position(|s| s.id == target_id)
+                            .map(|i| if after { i + 1 } else { i })
+                            .unwrap_or(self.services.len());
+                        self.services.insert(to_idx.min(self.services.len()), item);
+                        let _ = config::save_services(&self.services);
+                    }
+                }
                 ServicesAction::Delete(id) => {
                     self.service_mgr.remove_service(&id, &self.snapshot);
                     self.services.retain(|s| s.id != id);
-                    let _ = config::save_services(&self.services);
-                    self.toast(false, "Deleted dev service.");
+                    if self.services_ui.selected_id.as_deref() == Some(id.as_str()) {
+                        self.services_ui.selected_id = self.services.first().map(|s| s.id.clone());
+                    }
+                    match config::save_services(&self.services) {
+                        Ok(()) => self.toast(false, "Deleted dev service."),
+                        Err(e) => self.toast(true, format!("Deleted in memory, failed to save: {e}")),
+                    }
                 }
-                ServicesAction::Start(id) => {
+                ServicesAction::Start(id) | ServicesAction::StartRun(id) => {
                     if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
-                        match self.service_mgr.start(&svc) {
-                            Ok(()) => self.toast(false, format!("Started '{}'.", svc.name)),
+                        match self.service_mgr.start_new_run(&svc) {
+                            Ok(run_id) => {
+                                self.services_ui.active_run_id = Some(run_id);
+                                self.services_ui.selected_id = Some(svc.id);
+                                self.toast(false, format!("Started '{}' in new tab.", svc.name));
+                            }
                             Err(e) => self.toast(true, e),
                         }
                     }
@@ -680,11 +777,89 @@ impl NightPortsApp {
                 }
                 ServicesAction::Restart(id) => {
                     if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
-                        match self.service_mgr.restart(&svc, &self.snapshot) {
-                            Ok(()) => self.toast(false, format!("Restarted '{}'.", svc.name)),
+                        self.service_mgr.stop(&svc.id, &self.snapshot);
+                        match self.service_mgr.start_new_run(&svc) {
+                            Ok(run_id) => {
+                                self.services_ui.active_run_id = Some(run_id);
+                                self.toast(false, format!("Restarted '{}'.", svc.name));
+                            }
                             Err(e) => self.toast(true, e),
                         }
                     }
+                }
+                ServicesAction::StopRun(run_id) => {
+                    self.service_mgr.stop_run(run_id, &self.snapshot);
+                    self.toast(false, "Stopped tab.");
+                }
+                ServicesAction::RestartRun(run_id) => {
+                    if let Some(svc_id) = self.service_mgr.run(run_id).map(|r| r.service_id.clone())
+                        && let Some(svc) = self.services.iter().find(|s| s.id == svc_id).cloned()
+                    {
+                        match self.service_mgr.restart_run(run_id, &svc, &self.snapshot) {
+                            Ok(()) => {
+                                self.services_ui.active_run_id = Some(run_id);
+                                self.toast(false, format!("Restarted '{}'.", svc.name));
+                            }
+                            Err(e) => self.toast(true, e),
+                        }
+                    }
+                }
+                ServicesAction::CloseRun(run_id) => {
+                    self.service_mgr.close_run(run_id, &self.snapshot);
+                    if self.services_ui.active_run_id == Some(run_id) {
+                        self.services_ui.active_run_id =
+                            self.service_mgr.runs.last().map(|r| r.run_id);
+                    }
+                }
+                ServicesAction::CloseAllEnded => {
+                    let removed = self.service_mgr.close_all_ended();
+                    if let Some(aid) = self.services_ui.active_run_id
+                        && self.service_mgr.run(aid).is_none()
+                    {
+                        self.services_ui.active_run_id =
+                            self.service_mgr.runs.last().map(|r| r.run_id);
+                    }
+                    if removed > 0 {
+                        self.toast(false, format!("Closed {removed} ended tab(s)."));
+                    }
+                }
+                ServicesAction::CloseOtherRuns(keep_id) => {
+                    self.service_mgr.close_others(keep_id, &self.snapshot);
+                    self.services_ui.active_run_id = Some(keep_id);
+                }
+                ServicesAction::CloseRunsLeft(run_id) => {
+                    self.service_mgr.close_left(run_id, &self.snapshot);
+                }
+                ServicesAction::CloseRunsRight(run_id) => {
+                    self.service_mgr.close_right(run_id, &self.snapshot);
+                }
+                ServicesAction::TogglePinRun(run_id) => {
+                    self.service_mgr.toggle_pin_run(run_id);
+                }
+                ServicesAction::SetRunColor(run_id, color) => {
+                    self.service_mgr.set_run_color(run_id, color);
+                }
+                ServicesAction::MoveRun {
+                    run_id,
+                    target_run_id,
+                    after,
+                } => {
+                    self.service_mgr.move_run(run_id, target_run_id, after);
+                }
+                ServicesAction::ClearRunLogs(run_id) => {
+                    self.service_mgr.clear_run_logs(run_id);
+                }
+                ServicesAction::StartIds(ids) => {
+                    let errs = self.service_mgr.start_ids(&self.services, &ids);
+                    if errs.is_empty() {
+                        self.toast(false, format!("Started {} service(s).", ids.len()));
+                    } else {
+                        self.toast(true, errs.join(" | "));
+                    }
+                }
+                ServicesAction::StopIds(ids) => {
+                    self.service_mgr.stop_ids(&ids, &self.snapshot);
+                    self.toast(false, format!("Stopped {} service(s).", ids.len()));
                 }
                 ServicesAction::StartAll => {
                     let errs = self.service_mgr.start_all(&self.services);
@@ -704,6 +879,8 @@ impl NightPortsApp {
                 ServicesAction::OpenBrowser(url) => {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
+                ServicesAction::OpenFolder(path) => open_in_explorer(&path),
+                ServicesAction::OpenTerminal(path) => open_terminal_in(&path),
                 ServicesAction::JumpToPort(key) => {
                     self.active_view = ActiveView::Ports;
                     self.selected_key = Some(key);
@@ -713,6 +890,258 @@ impl NightPortsApp {
                 ServicesAction::CopyText { label, text } => {
                     ctx.copy_text(text);
                     self.toast(false, format!("Copied {label} to clipboard."));
+                }
+                ServicesAction::NewGroup => {
+                    self.group_dialog = Some(GroupDialog::new_empty());
+                }
+                ServicesAction::EditGroup(name) => {
+                    let color = self.services_ui.group_color(&name);
+                    let pinned = self.services_ui.group_pinned(&name);
+                    self.group_dialog = Some(GroupDialog::rename(&name, color, pinned));
+                }
+                ServicesAction::ToggleGroupPin(name) => {
+                    let meta = self
+                        .services_ui
+                        .view
+                        .group_meta
+                        .entry(name.clone())
+                        .or_insert_with(|| ServiceGroupMeta {
+                            name: name.clone(),
+                            ..Default::default()
+                        });
+                    meta.pinned = !meta.pinned;
+                    let now_pinned = meta.pinned;
+                    let _ = config::save_services_view(&self.services_ui.view);
+                    self.toast(
+                        false,
+                        if now_pinned {
+                            format!("Pinned group '{name}' to top.")
+                        } else {
+                            format!("Unpinned group '{name}'.")
+                        },
+                    );
+                }
+                ServicesAction::DeleteGroup(name) => {
+                    self.services_ui.view.group_meta.remove(&name);
+                    self.services_ui.view.group_order.retain(|g| g != &name);
+                    self.services_ui.view.collapsed_groups.remove(&name);
+                    self.services_ui.selected_groups.remove(&name);
+                    let mut changed = false;
+                    for s in &mut self.services {
+                        if s.group.trim() == name {
+                            s.group.clear();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = config::save_services(&self.services);
+                    }
+                    let _ = config::save_services_view(&self.services_ui.view);
+                    self.toast(false, format!("Removed group '{name}'."));
+                }
+                ServicesAction::DeleteGroups(names) => {
+                    let count = names.len();
+                    let name_set: std::collections::HashSet<&str> =
+                        names.iter().map(|s| s.as_str()).collect();
+                    for name in &names {
+                        self.services_ui.view.group_meta.remove(name);
+                        self.services_ui.view.collapsed_groups.remove(name);
+                        self.services_ui.selected_groups.remove(name);
+                    }
+                    self.services_ui
+                        .view
+                        .group_order
+                        .retain(|g| !name_set.contains(g.as_str()));
+                    let mut changed = false;
+                    for s in &mut self.services {
+                        if name_set.contains(s.group.trim()) {
+                            s.group.clear();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = config::save_services(&self.services);
+                    }
+                    let _ = config::save_services_view(&self.services_ui.view);
+                    self.services_ui.clear_multi_selection();
+                    self.toast(false, format!("Removed {count} groups."));
+                }
+                ServicesAction::SetGroupsColor { groups, color } => {
+                    let count = groups.len();
+                    for name in groups {
+                        let meta = self
+                            .services_ui
+                            .view
+                            .group_meta
+                            .entry(name.clone())
+                            .or_insert_with(|| ServiceGroupMeta {
+                                name,
+                                ..Default::default()
+                            });
+                        meta.color = color;
+                    }
+                    let _ = config::save_services_view(&self.services_ui.view);
+                    if count > 1 {
+                        self.toast(
+                            false,
+                            format!("Set color {} for {count} groups.", color.label()),
+                        );
+                    }
+                }
+                ServicesAction::SetGroupsPinned { groups, pinned } => {
+                    for name in groups {
+                        let meta = self
+                            .services_ui
+                            .view
+                            .group_meta
+                            .entry(name.clone())
+                            .or_insert_with(|| ServiceGroupMeta {
+                                name,
+                                ..Default::default()
+                            });
+                        meta.pinned = pinned;
+                    }
+                    let _ = config::save_services_view(&self.services_ui.view);
+                }
+                ServicesAction::StartGroups(groups) => {
+                    let name_set: std::collections::HashSet<&str> =
+                        groups.iter().map(|s| s.as_str()).collect();
+                    let to_start: Vec<_> = self
+                        .services
+                        .iter()
+                        .filter(|s| {
+                            let g = s.group.trim();
+                            let key = if g.is_empty() { "Ungrouped" } else { g };
+                            name_set.contains(key)
+                        })
+                        .cloned()
+                        .collect();
+                    for svc in to_start {
+                        if !self.service_mgr.state(&svc.id).is_active() {
+                            let _ = self.service_mgr.start(&svc);
+                        }
+                    }
+                }
+                ServicesAction::StopGroups(groups) => {
+                    let name_set: std::collections::HashSet<&str> =
+                        groups.iter().map(|s| s.as_str()).collect();
+                    for svc in &self.services {
+                        let g = svc.group.trim();
+                        let key = if g.is_empty() { "Ungrouped" } else { g };
+                        if name_set.contains(key) {
+                            self.service_mgr.stop(&svc.id, &self.snapshot);
+                        }
+                    }
+                }
+                ServicesAction::DeleteServices(ids) => {
+                    let count = ids.len();
+                    let id_set: std::collections::HashSet<&str> =
+                        ids.iter().map(|s| s.as_str()).collect();
+                    for id in &ids {
+                        self.service_mgr.remove_service(id, &self.snapshot);
+                    }
+                    self.services.retain(|s| !id_set.contains(s.id.as_str()));
+                    if self
+                        .services_ui
+                        .selected_id
+                        .as_deref()
+                        .is_some_and(|id| id_set.contains(id))
+                    {
+                        self.services_ui.selected_id = self.services.first().map(|s| s.id.clone());
+                    }
+                    self.services_ui.clear_multi_selection();
+                    match config::save_services(&self.services) {
+                        Ok(()) => self.toast(false, format!("Deleted {count} dev services.")),
+                        Err(e) => self.toast(true, format!("Deleted in memory, failed to save: {e}")),
+                    }
+                }
+                ServicesAction::SetServicesColor { ids, color } => {
+                    let count = ids.len();
+                    let id_set: std::collections::HashSet<&str> =
+                        ids.iter().map(|s| s.as_str()).collect();
+                    let mut changed = false;
+                    for svc in &mut self.services {
+                        if id_set.contains(svc.id.as_str()) {
+                            svc.color = color;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = config::save_services(&self.services);
+                        if count > 1 {
+                            self.toast(
+                                false,
+                                format!("Set color {} for {count} services.", color.label()),
+                            );
+                        }
+                    }
+                }
+                ServicesAction::SetServicesPinned { ids, pinned } => {
+                    let id_set: std::collections::HashSet<&str> =
+                        ids.iter().map(|s| s.as_str()).collect();
+                    let mut changed = false;
+                    for svc in &mut self.services {
+                        if id_set.contains(svc.id.as_str()) {
+                            svc.pinned = pinned;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = config::save_services(&self.services);
+                    }
+                }
+                ServicesAction::MoveServicesToGroup { ids, group } => {
+                    let target = group.trim().to_string();
+                    let id_set: std::collections::HashSet<&str> =
+                        ids.iter().map(|s| s.as_str()).collect();
+                    let mut changed = false;
+                    for svc in &mut self.services {
+                        if id_set.contains(svc.id.as_str()) {
+                            svc.group = if target == "Ungrouped" {
+                                String::new()
+                            } else {
+                                target.clone()
+                            };
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        if !self.services_ui.view.group_order.contains(&target)
+                            && target != "Ungrouped"
+                        {
+                            self.services_ui.view.group_order.push(target.clone());
+                            let _ = config::save_services_view(&self.services_ui.view);
+                        }
+                        if let Err(e) = config::save_services(&self.services) {
+                            self.toast(true, format!("Failed to save: {e}"));
+                        } else {
+                            self.toast(
+                                false,
+                                format!("Moved {} services to '{target}'.", ids.len()),
+                            );
+                        }
+                    }
+                }
+                ServicesAction::ReorderGroup {
+                    group,
+                    target_group,
+                    after,
+                } => {
+                    let mut order = self.services_ui.existing_groups(&self.services);
+                    if let Some(pos) = order.iter().position(|g| g == &group) {
+                        let moved = order.remove(pos);
+                        let insert_at = order
+                            .iter()
+                            .position(|g| g == &target_group)
+                            .map(|i| if after { i + 1 } else { i })
+                            .unwrap_or(order.len());
+                        order.insert(insert_at.min(order.len()), moved);
+                        self.services_ui.view.group_order = order;
+                        let _ = config::save_services_view(&self.services_ui.view);
+                    }
+                }
+                ServicesAction::ViewConfigChanged => {
+                    let _ = config::save_services_view(&self.services_ui.view);
                 }
             }
         }
@@ -799,10 +1228,16 @@ impl NightPortsApp {
 
         // Add/Edit Dev Service dialog
         if let Some(mut dlg) = self.service_dialog.take() {
-            match dialogs::show_service_dialog(ctx, &mut dlg) {
+            let existing_groups = self.services_ui.existing_groups(&self.services);
+            match dialogs::show_service_dialog(ctx, &mut dlg, &existing_groups) {
                 Some(ServiceDialogResult::Cancel) => {}
                 Some(ServiceDialogResult::Save(cfg)) => {
                     let saved_id = cfg.id.clone();
+                    let grp = cfg.group.trim().to_string();
+                    if !grp.is_empty() && !self.services_ui.view.group_order.contains(&grp) {
+                        self.services_ui.view.group_order.push(grp);
+                        let _ = config::save_services_view(&self.services_ui.view);
+                    }
                     if let Some(existing) = self.services.iter_mut().find(|s| s.id == cfg.id) {
                         *existing = cfg;
                     } else {
@@ -818,6 +1253,111 @@ impl NightPortsApp {
                     }
                 }
                 None => self.service_dialog = Some(dlg),
+            }
+        }
+
+        // New / Rename Group dialog
+        if let Some(mut dlg) = self.group_dialog.take() {
+            match dialogs::show_group_dialog(ctx, &mut dlg) {
+                Some(GroupDialogResult::Cancel) => {}
+                Some(GroupDialogResult::Save {
+                    original_name,
+                    name,
+                    color,
+                    pinned,
+                }) => {
+                    if let Some(orig) = original_name
+                        && orig != name
+                    {
+                        self.services_ui.view.group_meta.remove(&orig);
+                        if let Some(pos) = self
+                            .services_ui
+                            .view
+                            .group_order
+                            .iter()
+                            .position(|g| g == &orig)
+                        {
+                            self.services_ui.view.group_order[pos] = name.clone();
+                        }
+                        if self.services_ui.view.collapsed_groups.remove(&orig) {
+                            self.services_ui.view.collapsed_groups.insert(name.clone());
+                        }
+                        let mut changed = false;
+                        for s in &mut self.services {
+                            if s.group.trim() == orig {
+                                s.group = name.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let _ = config::save_services(&self.services);
+                        }
+                    }
+                    self.services_ui.view.group_meta.insert(
+                        name.clone(),
+                        ServiceGroupMeta {
+                            name: name.clone(),
+                            color,
+                            pinned,
+                        },
+                    );
+                    if !self.services_ui.view.group_order.contains(&name) {
+                        self.services_ui.view.group_order.push(name.clone());
+                    }
+                    let _ = config::save_services_view(&self.services_ui.view);
+                    self.toast(false, format!("Saved group '{name}'."));
+                }
+                None => self.group_dialog = Some(dlg),
+            }
+        }
+
+        // Import Services from folder / drag-and-drop dialog
+        if let Some(mut dlg) = self.import_dialog.take() {
+            match import_dialog::show_import_dialog(ctx, &mut dlg) {
+                Some(ImportDialogResult::Cancel) => {}
+                Some(ImportDialogResult::Import {
+                    services: imported,
+                    group_colors,
+                    apply_group_meta,
+                }) => {
+                    let count = imported.len();
+                    let group_count = group_colors.len();
+                    let first_id = imported.first().map(|s| s.id.clone());
+
+                    if apply_group_meta {
+                        for (gname, col) in group_colors {
+                            self.services_ui.view.group_meta.entry(gname.clone()).or_insert_with(
+                                || ServiceGroupMeta {
+                                    name: gname.clone(),
+                                    color: col,
+                                    pinned: false,
+                                },
+                            );
+                            if !self.services_ui.view.group_order.contains(&gname) {
+                                self.services_ui.view.group_order.push(gname);
+                            }
+                        }
+                        let _ = config::save_services_view(&self.services_ui.view);
+                    }
+
+                    self.services.extend(imported);
+                    match config::save_services(&self.services) {
+                        Ok(()) => {
+                            if let Some(id) = first_id {
+                                self.services_ui.selected_id = Some(id);
+                            }
+                            self.active_view = ActiveView::Services;
+                            let svc_word = if count == 1 { "service" } else { "services" };
+                            let grp_word = if group_count == 1 { "group" } else { "groups" };
+                            self.toast(
+                                false,
+                                format!("Imported {count} {svc_word} across {group_count} {grp_word}."),
+                            );
+                        }
+                        Err(e) => self.toast(true, e),
+                    }
+                }
+                None => self.import_dialog = Some(dlg),
             }
         }
 
@@ -882,6 +1422,7 @@ impl NightPortsApp {
             }
             CommandAction::QuickOpen => self.quick_open = Some(QuickOpen::default()),
             CommandAction::AddDevService => self.service_dialog = Some(ServiceDialog::new_empty()),
+            CommandAction::ImportFolder => self.open_import_folder_picker(ctx),
             CommandAction::StartAllServices => {
                 let errs = self.service_mgr.start_all(&self.services);
                 if errs.is_empty() {
@@ -1091,6 +1632,44 @@ impl NightPortsApp {
         }
         if changed {
             self.settings.save();
+        }
+    }
+
+    fn handle_os_file_drops(&mut self, ctx: &egui::Context) {
+        let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+        if hovered_count > 0 {
+            import_dialog::show_drop_overlay(ctx, hovered_count);
+        }
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let existing_groups = self.services_ui.existing_groups(&self.services);
+            self.import_dialog = Some(ImportDialog::start_scan(
+                ctx,
+                dropped,
+                &self.services,
+                &existing_groups,
+            ));
+        }
+    }
+
+    fn open_import_folder_picker(&mut self, ctx: &egui::Context) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Select folder to scan & import services")
+            .pick_folder()
+        {
+            let existing_groups = self.services_ui.existing_groups(&self.services);
+            self.import_dialog = Some(ImportDialog::start_scan(
+                ctx,
+                vec![folder],
+                &self.services,
+                &existing_groups,
+            ));
         }
     }
 }

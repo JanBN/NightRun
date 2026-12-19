@@ -528,6 +528,46 @@ impl ServiceColor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceRunner {
+    #[default]
+    Auto,
+    Batch,
+    PowerShell,
+    Node,
+    Cmd,
+}
+
+impl ServiceRunner {
+    pub const ALL: [ServiceRunner; 5] = [
+        ServiceRunner::Auto,
+        ServiceRunner::Batch,
+        ServiceRunner::PowerShell,
+        ServiceRunner::Node,
+        ServiceRunner::Cmd,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceRunner::Auto => "Auto-detect",
+            ServiceRunner::Batch => "Batch (.bat / .cmd)",
+            ServiceRunner::PowerShell => "PowerShell (.ps1)",
+            ServiceRunner::Node => "Node / package.json",
+            ServiceRunner::Cmd => "Command (cmd)",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            ServiceRunner::Auto => "AUTO",
+            ServiceRunner::Batch => "BAT",
+            ServiceRunner::PowerShell => "PS1",
+            ServiceRunner::Node => "NODE",
+            ServiceRunner::Cmd => "CMD",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DevServiceConfig {
@@ -539,6 +579,9 @@ pub struct DevServiceConfig {
     pub auto_restart: bool,
     pub group: String,
     pub color: ServiceColor,
+    pub runner: ServiceRunner,
+    pub pinned: bool,
+    pub notes: String,
 }
 
 impl Default for DevServiceConfig {
@@ -552,7 +595,391 @@ impl Default for DevServiceConfig {
             auto_restart: false,
             group: "Local".to_string(),
             color: ServiceColor::Blue,
+            runner: ServiceRunner::Auto,
+            pinned: false,
+            notes: String::new(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceGroupMeta {
+    pub name: String,
+    pub color: ServiceColor,
+    pub pinned: bool,
+}
+
+impl Default for ServiceGroupMeta {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            color: ServiceColor::Amber,
+            pinned: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceGroupBy {
+    #[default]
+    Group,
+    Directory,
+    Runner,
+    Status,
+    Color,
+    None,
+}
+
+impl ServiceGroupBy {
+    pub const ALL: [ServiceGroupBy; 6] = [
+        ServiceGroupBy::Group,
+        ServiceGroupBy::Directory,
+        ServiceGroupBy::Runner,
+        ServiceGroupBy::Status,
+        ServiceGroupBy::Color,
+        ServiceGroupBy::None,
+    ];
+
+    /// Dimensions that can be stacked as multi-level grouping hierarchy.
+    pub const DIMENSIONS: [ServiceGroupBy; 5] = [
+        ServiceGroupBy::Group,
+        ServiceGroupBy::Directory,
+        ServiceGroupBy::Runner,
+        ServiceGroupBy::Status,
+        ServiceGroupBy::Color,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceGroupBy::Group => "Group (folders)",
+            ServiceGroupBy::Directory => "Directory (folder path)",
+            ServiceGroupBy::Runner => "Type (Runner)",
+            ServiceGroupBy::Status => "Status",
+            ServiceGroupBy::Color => "Color",
+            ServiceGroupBy::None => "None (flat)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ServiceGroupBy::Group => "Group",
+            ServiceGroupBy::Directory => "Directory",
+            ServiceGroupBy::Runner => "Type",
+            ServiceGroupBy::Status => "Status",
+            ServiceGroupBy::Color => "Color",
+            ServiceGroupBy::None => "Flat",
+        }
+    }
+}
+
+/// How `ServiceGroupBy::Directory` formats a service's directory path into a group label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectoryPathMode {
+    /// Full directory path (e.g. `C:\temp\projects\BCD_v8`).
+    FullPath,
+    /// Last N trailing folders (e.g. `projects\BCD_v8` when `dir_last_n = 2`).
+    #[default]
+    LastSegments,
+    /// Compact root + ellipsis + last N folders (e.g. `C:\…\projects\BCD_v8`).
+    Compact,
+}
+
+impl DirectoryPathMode {
+    pub const ALL: [DirectoryPathMode; 3] = [
+        DirectoryPathMode::LastSegments,
+        DirectoryPathMode::Compact,
+        DirectoryPathMode::FullPath,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            DirectoryPathMode::FullPath => "Full path",
+            DirectoryPathMode::LastSegments => "Last N folders",
+            DirectoryPathMode::Compact => "Compact",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceSortBy {
+    #[default]
+    Manual,
+    Name,
+    Status,
+    Runner,
+    Port,
+    Group,
+}
+
+impl ServiceSortBy {
+    pub const ALL: [ServiceSortBy; 6] = [
+        ServiceSortBy::Manual,
+        ServiceSortBy::Name,
+        ServiceSortBy::Status,
+        ServiceSortBy::Runner,
+        ServiceSortBy::Port,
+        ServiceSortBy::Group,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceSortBy::Manual => "Manual Order",
+            ServiceSortBy::Name => "Name",
+            ServiceSortBy::Status => "Status (Running first)",
+            ServiceSortBy::Runner => "Type (Runner)",
+            ServiceSortBy::Port => "Expected Port",
+            ServiceSortBy::Group => "Group",
+        }
+    }
+}
+
+pub const DEFAULT_LOG_FONT_SIZE: f32 = 11.5;
+pub const MIN_LOG_FONT_SIZE: f32 = 8.0;
+pub const MAX_LOG_FONT_SIZE: f32 = 24.0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceViewConfig {
+    pub group_by: ServiceGroupBy,
+    pub subgroup_by_runner: bool,
+    /// Ordered multi-level grouping hierarchy (e.g. `[Group, Directory]`).
+    /// When `None`, falls back to legacy `group_by` (+ `subgroup_by_runner`).
+    pub grouping_levels: Option<Vec<ServiceGroupBy>>,
+    /// How `ServiceGroupBy::Directory` formats directory paths.
+    pub dir_path_mode: DirectoryPathMode,
+    /// Number of trailing folders to show for `LastSegments` / `Compact` modes (1..=8).
+    pub dir_last_n: u8,
+    /// Optional base prefix to strip from directory paths before displaying.
+    pub dir_strip_prefix: String,
+    /// Display directory separators as forward slashes (`/`).
+    pub dir_forward_slash: bool,
+    /// Merge directories that differ only by letter casing (useful on Windows).
+    pub dir_case_insensitive: bool,
+    /// Hide empty custom groups when not filtering.
+    pub hide_empty_groups: bool,
+    pub sort_by: ServiceSortBy,
+    pub sort_desc: bool,
+    pub pin_favorites: bool,
+    pub running_only: bool,
+    pub errors_only: bool,
+    pub runner_filter: Option<ServiceRunner>,
+    pub collapsed_groups: HashSet<String>,
+    pub group_order: Vec<String>,
+    pub group_meta: HashMap<String, ServiceGroupMeta>,
+    pub sidebar_width: Option<f32>,
+    /// Font size (in points) used in the service log viewer, independent of UI zoom.
+    pub log_font_size: f32,
+}
+
+impl Default for ServiceViewConfig {
+    fn default() -> Self {
+        Self {
+            group_by: ServiceGroupBy::Group,
+            subgroup_by_runner: false,
+            grouping_levels: None,
+            dir_path_mode: DirectoryPathMode::LastSegments,
+            dir_last_n: 2,
+            dir_strip_prefix: String::new(),
+            dir_forward_slash: false,
+            dir_case_insensitive: true,
+            hide_empty_groups: false,
+            sort_by: ServiceSortBy::Manual,
+            sort_desc: false,
+            pin_favorites: true,
+            running_only: false,
+            errors_only: false,
+            runner_filter: None,
+            collapsed_groups: HashSet::new(),
+            group_order: Vec::new(),
+            group_meta: HashMap::new(),
+            sidebar_width: None,
+            log_font_size: DEFAULT_LOG_FONT_SIZE,
+        }
+    }
+}
+
+impl ServiceViewConfig {
+    /// Effective ordered list of grouping levels (empty = flat list).
+    pub fn effective_levels(&self) -> Vec<ServiceGroupBy> {
+        if let Some(levels) = &self.grouping_levels {
+            return levels
+                .iter()
+                .copied()
+                .filter(|g| *g != ServiceGroupBy::None)
+                .collect();
+        }
+        if self.group_by == ServiceGroupBy::None {
+            return Vec::new();
+        }
+        let mut levels = vec![self.group_by];
+        if self.subgroup_by_runner && self.group_by != ServiceGroupBy::Runner {
+            levels.push(ServiceGroupBy::Runner);
+        }
+        levels
+    }
+
+    /// Update the grouping hierarchy and keep legacy fields in sync.
+    pub fn set_levels(&mut self, levels: Vec<ServiceGroupBy>) {
+        let mut deduped: Vec<ServiceGroupBy> = Vec::new();
+        for l in levels {
+            if l != ServiceGroupBy::None && !deduped.contains(&l) {
+                deduped.push(l);
+            }
+        }
+        self.group_by = deduped.first().copied().unwrap_or(ServiceGroupBy::None);
+        self.subgroup_by_runner =
+            deduped.len() > 1 && deduped[1] == ServiceGroupBy::Runner;
+        self.grouping_levels = Some(deduped);
+    }
+
+    /// Short human-readable summary of the active hierarchy (e.g. `Group › Dir (2)`).
+    pub fn hierarchy_summary(&self) -> String {
+        let levels = self.effective_levels();
+        if levels.is_empty() {
+            return "Flat".to_string();
+        }
+        levels
+            .iter()
+            .map(|l| match l {
+                ServiceGroupBy::Directory => match self.dir_path_mode {
+                    DirectoryPathMode::FullPath => "Dir (full)".to_string(),
+                    DirectoryPathMode::LastSegments => format!("Dir (last {})", self.dir_last_n.clamp(1, 8)),
+                    DirectoryPathMode::Compact => format!("Dir (…/{})", self.dir_last_n.clamp(1, 8)),
+                },
+                other => other.short_label().to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" › ")
+    }
+
+    /// Format a directory path according to `dir_path_mode`, `dir_last_n`,
+    /// `dir_strip_prefix`, and `dir_forward_slash`.
+    pub fn format_directory(&self, raw_path: &str) -> String {
+        let sep = if self.dir_forward_slash { "/" } else { "\\" };
+        let trimmed = raw_path
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            return "(No Directory)".to_string();
+        }
+
+        // Normalize separators for splitting
+        let normalized_parts: Vec<&str> = trimmed
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if normalized_parts.is_empty() {
+            return "(No Directory)".to_string();
+        }
+
+        // Strip optional base prefix
+        let prefix_clean = self
+            .dir_strip_prefix
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/']);
+        let prefix_parts: Vec<&str> = if prefix_clean.is_empty() {
+            Vec::new()
+        } else {
+            prefix_clean
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
+        let after_prefix: &[&str] = if !prefix_parts.is_empty()
+            && normalized_parts.len() > prefix_parts.len()
+            && prefix_parts.iter().zip(normalized_parts.iter()).all(|(a, b)| {
+                if self.dir_case_insensitive {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            })
+        {
+            &normalized_parts[prefix_parts.len()..]
+        } else if !prefix_parts.is_empty()
+            && normalized_parts.len() == prefix_parts.len()
+            && prefix_parts.iter().zip(normalized_parts.iter()).all(|(a, b)| {
+                if self.dir_case_insensitive {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            })
+        {
+            // Exact match to prefix -> show last folder name
+            &normalized_parts[normalized_parts.len() - 1..]
+        } else {
+            &normalized_parts[..]
+        };
+
+        let n = self.dir_last_n.clamp(1, 8) as usize;
+        match self.dir_path_mode {
+            DirectoryPathMode::FullPath => {
+                // Preserve leading slash for POSIX paths if present and no prefix stripped
+                if after_prefix.len() == normalized_parts.len() && trimmed.starts_with('/') {
+                    format!("/{joined}", joined = after_prefix.join(sep))
+                } else {
+                    after_prefix.join(sep)
+                }
+            }
+            DirectoryPathMode::LastSegments => {
+                let start = after_prefix.len().saturating_sub(n);
+                after_prefix[start..].join(sep)
+            }
+            DirectoryPathMode::Compact => {
+                if after_prefix.len() <= n + 1 {
+                    after_prefix.join(sep)
+                } else {
+                    let root = after_prefix[0];
+                    let tail = after_prefix[after_prefix.len() - n..].join(sep);
+                    format!("{root}{sep}…{sep}{tail}")
+                }
+            }
+        }
+    }
+
+    /// Compute the common parent directory prefix across a slice of paths.
+    pub fn detect_common_prefix(paths: &[&str], case_insensitive: bool) -> String {
+        let split_paths: Vec<Vec<&str>> = paths
+            .iter()
+            .map(|p| {
+                p.trim()
+                    .trim_matches('"')
+                    .trim_end_matches(['\\', '/'])
+                    .split(['\\', '/'])
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|parts| !parts.is_empty())
+            .collect();
+        if split_paths.len() < 2 {
+            return String::new();
+        }
+        let min_len = split_paths.iter().map(|p| p.len()).min().unwrap_or(0);
+        let mut common = 0usize;
+        for i in 0..min_len {
+            let first = split_paths[0][i];
+            let all_match = split_paths.iter().all(|p| {
+                if case_insensitive {
+                    p[i].eq_ignore_ascii_case(first)
+                } else {
+                    p[i] == first
+                }
+            });
+            if all_match {
+                common = i + 1;
+            } else {
+                break;
+            }
+        }
+        if common == 0 {
+            return String::new();
+        }
+        split_paths[0][..common].join("\\")
     }
 }
 

@@ -4,6 +4,7 @@ mod command_palette;
 mod dialogs;
 mod fonts;
 mod history_view;
+mod import_dialog;
 mod inspector;
 mod markdown;
 mod open_vsx;
@@ -34,7 +35,8 @@ use nightports_core::scanner::PortScanner;
 use nightports_core::services::ServiceManager;
 
 use crate::command_palette::CommandPalette;
-use crate::dialogs::{ConfirmKillDialog, ServiceDialog};
+use crate::dialogs::{ConfirmKillDialog, GroupDialog, ServiceDialog};
+use crate::import_dialog::ImportDialog;
 use crate::quick_open::QuickOpen;
 use crate::services_view::ServicesUiState;
 use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
@@ -68,6 +70,8 @@ pub struct NightPortsApp {
     pub quick_open: Option<QuickOpen>,
     pub confirm_kill: Option<ConfirmKillDialog>,
     pub service_dialog: Option<ServiceDialog>,
+    pub group_dialog: Option<GroupDialog>,
+    pub import_dialog: Option<ImportDialog>,
     pub chord_k_until: Option<Instant>,
     pub active_view: ActiveView,
     pub snapshot: PortSnapshot,
@@ -137,6 +141,7 @@ impl NightPortsApp {
         });
 
         let services = config::load_services();
+        let services_view_cfg = config::load_services_view();
 
         Self {
             ctx: ctx.clone(),
@@ -148,8 +153,10 @@ impl NightPortsApp {
             quick_open: None,
             confirm_kill: None,
             service_dialog: None,
+            group_dialog: None,
+            import_dialog: None,
             chord_k_until: None,
-            active_view: ActiveView::Ports,
+            active_view: ActiveView::Services,
             snapshot: PortSnapshot::default(),
             filter,
             focus_search: false,
@@ -160,7 +167,7 @@ impl NightPortsApp {
             history_dev_only: false,
             services,
             service_mgr: ServiceManager::new(),
-            services_ui: ServicesUiState::default(),
+            services_ui: ServicesUiState::with_view(services_view_cfg),
             toasts: Vec::new(),
             brand_icon: load_brand_texture(ctx),
             last_geom_save: Instant::now(),
@@ -263,6 +270,8 @@ impl NightPortsApp {
             || self.theme_picker.is_some()
             || self.confirm_kill.is_some()
             || self.service_dialog.is_some()
+            || self.group_dialog.is_some()
+            || self.import_dialog.is_some()
     }
 
     pub fn toast(&mut self, is_err: bool, msg: impl Into<String>) {

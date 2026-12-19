@@ -1,12 +1,13 @@
 //! Persistent configuration storage under `%APPDATA%\NightPorts`.
 //! Overridable via `NIGHTPORTS_CONFIG_DIR` for portable mode and unit tests.
-use crate::model::DevServiceConfig;
+use crate::model::{DevServiceConfig, ServiceViewConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const SERVICES_FILE: &str = "services.json";
+pub const SERVICES_VIEW_FILE: &str = "services_view.json";
 pub const FAVORITES_FILE: &str = "favorites.json";
 
 /// Returns the configuration folder path (`NIGHTPORTS_CONFIG_DIR` overrides `%APPDATA%\NightPorts`).
@@ -77,6 +78,22 @@ pub fn save_services(services: &[DevServiceConfig]) -> Result<(), String> {
     write_json(SERVICES_FILE, services)
 }
 
+pub fn load_services_view_from(dir: &Path) -> ServiceViewConfig {
+    read_json_from(dir, SERVICES_VIEW_FILE).unwrap_or_default()
+}
+
+pub fn save_services_view_to(dir: &Path, view: &ServiceViewConfig) -> Result<(), String> {
+    write_json_to(dir, SERVICES_VIEW_FILE, view)
+}
+
+pub fn load_services_view() -> ServiceViewConfig {
+    read_json(SERVICES_VIEW_FILE).unwrap_or_default()
+}
+
+pub fn save_services_view(view: &ServiceViewConfig) -> Result<(), String> {
+    write_json(SERVICES_VIEW_FILE, view)
+}
+
 pub fn load_favorites_from(dir: &Path) -> Option<HashSet<u16>> {
     read_json_from(dir, FAVORITES_FILE)
 }
@@ -118,6 +135,8 @@ mod tests {
                 auto_restart: true,
                 group: "Web".into(),
                 color: ServiceColor::Teal,
+                runner: crate::model::ServiceRunner::Node,
+                ..Default::default()
             },
             DevServiceConfig {
                 id: "svc_2".into(),
@@ -128,6 +147,8 @@ mod tests {
                 auto_restart: false,
                 group: "Backend".into(),
                 color: ServiceColor::Purple,
+                runner: crate::model::ServiceRunner::Auto,
+                ..Default::default()
             },
         ];
         save_services_to(&dir, &services).expect("save should succeed");

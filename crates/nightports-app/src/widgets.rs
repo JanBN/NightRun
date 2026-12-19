@@ -47,6 +47,12 @@ pub enum Icon {
     Command,
     Filter,
     Shield,
+    FolderPlus,
+    Sort,
+    ExpandAll,
+    More,
+    Alert,
+    Edit,
 }
 
 /// Paint a crisp 16x16 vector icon centered in `rect`.
@@ -317,6 +323,47 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 ],
                 thin,
             ));
+        }
+        Icon::FolderPlus => {
+            painter.add(Shape::closed_line(
+                vec![
+                    at(-5.2, -3.5),
+                    at(-1.2, -3.5),
+                    at(0.2, -1.8),
+                    at(5.2, -1.8),
+                    at(5.2, 4.5),
+                    at(-5.2, 4.5),
+                ],
+                thin,
+            ));
+            line(&[(0.0, -0.3), (0.0, 2.9)]);
+            line(&[(-1.6, 1.3), (1.6, 1.3)]);
+        }
+        Icon::Sort => {
+            line(&[(-2.4, 4.5), (-2.4, -4.2)]);
+            line(&[(-4.4, -2.2), (-2.4, -4.2), (-0.4, -2.2)]);
+            line(&[(2.4, -4.5), (2.4, 4.2)]);
+            line(&[(0.4, 2.2), (2.4, 4.2), (4.4, 2.2)]);
+        }
+        Icon::ExpandAll => {
+            line(&[(-3.2, -1.6), (0.0, -4.6), (3.2, -1.6)]);
+            line(&[(-3.2, 1.6), (0.0, 4.6), (3.2, 1.6)]);
+        }
+        Icon::More => {
+            painter.circle_filled(at(-4.0, 0.0), 1.15, color);
+            painter.circle_filled(at(0.0, 0.0), 1.15, color);
+            painter.circle_filled(at(4.0, 0.0), 1.15, color);
+        }
+        Icon::Alert => {
+            painter.add(Shape::closed_line(
+                vec![at(0.0, -5.0), at(5.2, 4.2), at(-5.2, 4.2)],
+                thin,
+            ));
+            line(&[(0.0, -1.5), (0.0, 1.2)]);
+            painter.circle_filled(at(0.0, 2.8), 0.75, color);
+        }
+        Icon::Edit => {
+            line(&[(-4.2, 4.2), (-1.4, 3.6), (4.2, -2.0), (2.0, -4.2), (-3.6, 1.4), (-4.2, 4.2)]);
         }
     }
 }

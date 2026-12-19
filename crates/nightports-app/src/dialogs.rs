@@ -3,7 +3,8 @@ use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 use egui::{Align2, Color32, Key, RichText, vec2};
-use nightports_core::model::{DevServiceConfig, ServiceColor, new_id};
+use nightports_core::model::{DevServiceConfig, ServiceColor, ServiceRunner, new_id};
+use nightports_core::services::{self, PackageScript};
 
 pub struct ConfirmKillDialog {
     pub pid: u32,
@@ -139,13 +140,23 @@ pub struct ServiceDialog {
     pub working_dir: String,
     pub expected_port_text: String,
     pub auto_restart: bool,
+    pub pinned: bool,
     pub group: String,
+    pub notes: String,
     pub color: ServiceColor,
+    pub runner: ServiceRunner,
     pub error: Option<String>,
+    pub detected_dir: String,
+    pub detected_pm: String,
+    pub detected_scripts: Vec<PackageScript>,
 }
 
 impl ServiceDialog {
     pub fn new_empty() -> Self {
+        Self::new_in_group("Local")
+    }
+
+    pub fn new_in_group(group: &str) -> Self {
         Self {
             is_new: true,
             id: new_id("svc"),
@@ -154,14 +165,24 @@ impl ServiceDialog {
             working_dir: String::new(),
             expected_port_text: String::new(),
             auto_restart: false,
-            group: "Local".to_string(),
+            pinned: false,
+            group: if group.trim().is_empty() {
+                "Local".to_string()
+            } else {
+                group.trim().to_string()
+            },
+            notes: String::new(),
             color: ServiceColor::Blue,
+            runner: ServiceRunner::Auto,
             error: None,
+            detected_dir: String::new(),
+            detected_pm: "npm".to_string(),
+            detected_scripts: Vec::new(),
         }
     }
 
     pub fn from_config(cfg: &DevServiceConfig) -> Self {
-        Self {
+        let mut dlg = Self {
             is_new: false,
             id: cfg.id.clone(),
             name: cfg.name.clone(),
@@ -169,14 +190,22 @@ impl ServiceDialog {
             working_dir: cfg.working_dir.clone(),
             expected_port_text: cfg.expected_port.map(|p| p.to_string()).unwrap_or_default(),
             auto_restart: cfg.auto_restart,
+            pinned: cfg.pinned,
             group: cfg.group.clone(),
+            notes: cfg.notes.clone(),
             color: cfg.color,
+            runner: cfg.runner,
             error: None,
-        }
+            detected_dir: String::new(),
+            detected_pm: "npm".to_string(),
+            detected_scripts: Vec::new(),
+        };
+        dlg.refresh_package_scripts();
+        dlg
     }
 
     pub fn from_port_entry(name: &str, cmd: &str, cwd: &str, port: u16) -> Self {
-        Self {
+        let mut dlg = Self {
             is_new: true,
             id: new_id("svc"),
             name: name.to_string(),
@@ -184,10 +213,93 @@ impl ServiceDialog {
             working_dir: cwd.to_string(),
             expected_port_text: port.to_string(),
             auto_restart: false,
+            pinned: false,
             group: "Local".to_string(),
+            notes: String::new(),
             color: ServiceColor::Teal,
+            runner: ServiceRunner::Auto,
             error: None,
+            detected_dir: String::new(),
+            detected_pm: "npm".to_string(),
+            detected_scripts: Vec::new(),
+        };
+        dlg.refresh_package_scripts();
+        dlg
+    }
+
+    fn refresh_package_scripts(&mut self) {
+        let dir = self.working_dir.trim();
+        if dir == self.detected_dir {
+            return;
         }
+        self.detected_dir = dir.to_string();
+        let (pm, scripts) = services::read_package_scripts(dir);
+        self.detected_pm = pm;
+        self.detected_scripts = scripts;
+    }
+
+    fn apply_picked_file(&mut self, path: &std::path::Path) {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let lower = file_name.to_ascii_lowercase();
+        let parent = path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        if lower == "package.json" {
+            self.working_dir = parent;
+            self.runner = ServiceRunner::Node;
+            self.refresh_package_scripts();
+            if self.name.trim().is_empty()
+                && let Some(folder) = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+            {
+                self.name = folder.to_string();
+            }
+            if let Some(first) = self
+                .detected_scripts
+                .iter()
+                .find(|s| s.name == "dev")
+                .or_else(|| self.detected_scripts.iter().find(|s| s.name == "start"))
+                .or_else(|| self.detected_scripts.first())
+            {
+                self.command = services::script_run_command(&self.detected_pm, &first.name);
+            }
+        } else if lower.ends_with(".ps1") {
+            self.working_dir = parent;
+            self.command = file_name.clone();
+            self.runner = ServiceRunner::PowerShell;
+            if self.name.trim().is_empty() {
+                self.name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+            }
+        } else if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+            self.working_dir = parent;
+            self.command = file_name.clone();
+            self.runner = ServiceRunner::Batch;
+            if self.name.trim().is_empty() {
+                self.name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+            }
+        } else {
+            if self.working_dir.trim().is_empty() {
+                self.working_dir = parent;
+            }
+            self.command = file_name;
+        }
+        self.error = None;
     }
 }
 
@@ -199,6 +311,7 @@ pub enum ServiceDialogResult {
 pub fn show_service_dialog(
     ctx: &egui::Context,
     dlg: &mut ServiceDialog,
+    existing_groups: &[String],
 ) -> Option<ServiceDialogResult> {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         return Some(ServiceDialogResult::Cancel);
@@ -228,9 +341,11 @@ pub fn show_service_dialog(
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .max_width(480.0)
+        .max_width(540.0)
         .show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(520.0);
+            dlg.refresh_package_scripts();
+
             egui::Grid::new("svc-form-grid")
                 .num_columns(2)
                 .spacing([12.0, 8.0])
@@ -238,34 +353,105 @@ pub fn show_service_dialog(
                     ui.label("Name");
                     ui.add(
                         egui::TextEdit::singleline(&mut dlg.name)
-                            .desired_width(320.0)
-                            .hint_text("e.g. Frontend (Vite)"),
+                            .desired_width(380.0)
+                            .hint_text("e.g. Frontend (Vite) or Start API"),
                     );
                     ui.end_row();
 
-                    ui.label("Command");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.command)
-                            .desired_width(320.0)
-                            .font(egui::FontId::monospace(TextSize::SM))
-                            .hint_text("e.g. npm run dev"),
-                    );
+                    ui.label("Type");
+                    egui::ComboBox::from_id_salt("svc-runner-combo")
+                        .width(220.0)
+                        .selected_text(dlg.runner.label())
+                        .show_ui(ui, |ui| {
+                            for runner in ServiceRunner::ALL {
+                                if ui
+                                    .selectable_label(dlg.runner == runner, runner.label())
+                                    .pointer()
+                                    .clicked()
+                                {
+                                    dlg.runner = runner;
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Command / Script");
+                    ui.horizontal(|ui| {
+                        let hint = match dlg.runner {
+                            ServiceRunner::Batch => "e.g. start.bat or C:\\app\\start.bat --dev",
+                            ServiceRunner::PowerShell => "e.g. run.ps1 -Port 3000",
+                            ServiceRunner::Node => "e.g. npm run dev / pnpm dev / yarn start",
+                            ServiceRunner::Cmd => "e.g. cargo run --release",
+                            ServiceRunner::Auto => {
+                                "e.g. start.bat, run.ps1, npm run dev, cargo run"
+                            }
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dlg.command)
+                                .desired_width(288.0)
+                                .font(egui::FontId::monospace(TextSize::SM))
+                                .hint_text(hint),
+                        );
+                        if ui
+                            .button("Pick File…")
+                            .on_hover_text("Select a .bat, .cmd, .ps1, or package.json file")
+                            .pointer()
+                            .clicked()
+                        {
+                            let mut fd = rfd::FileDialog::new()
+                                .add_filter("Scripts & package.json", &["bat", "cmd", "ps1", "json"])
+                                .add_filter("Batch scripts", &["bat", "cmd"])
+                                .add_filter("PowerShell scripts", &["ps1"])
+                                .add_filter("All files", &["*"]);
+                            if !dlg.working_dir.trim().is_empty() {
+                                fd = fd.set_directory(dlg.working_dir.trim());
+                            }
+                            if let Some(file) = fd.pick_file() {
+                                dlg.apply_picked_file(&file);
+                            }
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Working Dir");
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut dlg.working_dir)
-                                .desired_width(250.0)
+                                .desired_width(288.0)
                                 .hint_text(r"C:\projects\myapp"),
                         );
                         if ui.button("Browse…").pointer().clicked()
                             && let Some(folder) = rfd::FileDialog::new().pick_folder()
                         {
                             dlg.working_dir = folder.display().to_string();
+                            dlg.refresh_package_scripts();
                         }
                     });
                     ui.end_row();
+
+                    if !dlg.detected_scripts.is_empty() {
+                        ui.label(
+                            RichText::new(format!("{} scripts", dlg.detected_pm))
+                                .size(TextSize::XS)
+                                .color(p.text_dim),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for script in &dlg.detected_scripts {
+                                let run_cmd =
+                                    services::script_run_command(&dlg.detected_pm, &script.name);
+                                let selected = dlg.command.trim() == run_cmd;
+                                if widgets::filter_chip(ui, &script.name, selected, Some(p.accent))
+                                    .on_hover_text(format!("{run_cmd}\n{}", script.command))
+                                    .clicked()
+                                {
+                                    dlg.command = run_cmd;
+                                    dlg.runner = ServiceRunner::Node;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
 
                     ui.label("Expected Port");
                     ui.add(
@@ -276,11 +462,29 @@ pub fn show_service_dialog(
                     ui.end_row();
 
                     ui.label("Group");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.group)
-                            .desired_width(180.0)
-                            .hint_text("Local / Web / API / DB"),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dlg.group)
+                                .desired_width(180.0)
+                                .hint_text("Local / Web / API / DB"),
+                        );
+                        if !existing_groups.is_empty() {
+                            egui::ComboBox::from_id_salt("svc-group-pick")
+                                .width(120.0)
+                                .selected_text("Existing…")
+                                .show_ui(ui, |ui| {
+                                    for g in existing_groups {
+                                        if ui
+                                            .selectable_label(dlg.group.trim() == g.as_str(), g)
+                                            .pointer()
+                                            .clicked()
+                                        {
+                                            dlg.group = g.clone();
+                                        }
+                                    }
+                                });
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Color");
@@ -306,8 +510,12 @@ pub fn show_service_dialog(
                     });
                     ui.end_row();
 
-                    ui.label("Auto-restart");
-                    ui.checkbox(&mut dlg.auto_restart, "Restart automatically if process exits");
+                    ui.label("Options");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut dlg.auto_restart, "Auto-restart on exit");
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut dlg.pinned, "Pin to top");
+                    });
                     ui.end_row();
                 });
 
@@ -347,11 +555,163 @@ pub fn show_service_dialog(
                                 auto_restart: dlg.auto_restart,
                                 group: dlg.group.trim().to_string(),
                                 color: dlg.color,
+                                runner: dlg.runner,
+                                pinned: dlg.pinned,
+                                notes: dlg.notes.trim().to_string(),
                             }));
                         }
                     }
                     if ui.button("Cancel").pointer().clicked() {
                         result = Some(ServiceDialogResult::Cancel);
+                    }
+                });
+            });
+        });
+
+    result
+}
+
+pub struct GroupDialog {
+    pub original_name: Option<String>,
+    pub name: String,
+    pub color: ServiceColor,
+    pub pinned: bool,
+    pub error: Option<String>,
+}
+
+impl GroupDialog {
+    pub fn new_empty() -> Self {
+        Self {
+            original_name: None,
+            name: String::new(),
+            color: ServiceColor::Amber,
+            pinned: false,
+            error: None,
+        }
+    }
+
+    pub fn rename(name: &str, color: ServiceColor, pinned: bool) -> Self {
+        Self {
+            original_name: Some(name.to_string()),
+            name: name.to_string(),
+            color,
+            pinned,
+            error: None,
+        }
+    }
+}
+
+pub enum GroupDialogResult {
+    Cancel,
+    Save {
+        original_name: Option<String>,
+        name: String,
+        color: ServiceColor,
+        pinned: bool,
+    },
+}
+
+pub fn show_group_dialog(
+    ctx: &egui::Context,
+    dlg: &mut GroupDialog,
+) -> Option<GroupDialogResult> {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        return Some(GroupDialogResult::Cancel);
+    }
+
+    let rect = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("grp-dlg-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_response(rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+
+    let p = Palette::for_ctx(ctx);
+    let title = if dlg.original_name.is_some() {
+        "Edit Group"
+    } else {
+        "New Group"
+    };
+    let mut result = None;
+
+    egui::Window::new(title)
+        .id(egui::Id::unique("grp-dlg-window"))
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .max_width(400.0)
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            egui::Grid::new("grp-form-grid")
+                .num_columns(2)
+                .spacing([12.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut dlg.name)
+                            .desired_width(250.0)
+                            .hint_text("e.g. Frontend, Backend, Scripts"),
+                    );
+                    if dlg.name.is_empty() && dlg.original_name.is_none() {
+                        te.request_focus();
+                    }
+                    ui.end_row();
+
+                    ui.label("Color");
+                    ui.horizontal(|ui| {
+                        for col in ServiceColor::ALL {
+                            let (r, g, b) = col.rgb();
+                            let c = Color32::from_rgb(r, g, b);
+                            let active = dlg.color == col;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::click());
+                            ui.painter().circle_filled(rect.center(), 7.5, c);
+                            if active {
+                                ui.painter().circle_stroke(
+                                    rect.center(),
+                                    9.5,
+                                    egui::Stroke::new(1.5, p.text),
+                                );
+                            }
+                            if resp.on_hover_text(col.label()).pointer().clicked() {
+                                dlg.color = col;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Pin");
+                    ui.checkbox(&mut dlg.pinned, "Pin group to top");
+                    ui.end_row();
+                });
+
+            if let Some(err) = &dlg.error {
+                ui.add_space(Space::XS);
+                ui.label(RichText::new(err).size(TextSize::SM).color(p.deleted));
+            }
+
+            ui.add_space(Space::SM);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::primary_button(ui, Some(Icon::Check), "Save").clicked() {
+                        let name = dlg.name.trim().to_string();
+                        if name.is_empty() {
+                            dlg.error = Some("Group name is required.".to_string());
+                        } else {
+                            result = Some(GroupDialogResult::Save {
+                                original_name: dlg.original_name.clone(),
+                                name,
+                                color: dlg.color,
+                                pinned: dlg.pinned,
+                            });
+                        }
+                    }
+                    if ui.button("Cancel").pointer().clicked() {
+                        result = Some(GroupDialogResult::Cancel);
                     }
                 });
             });
