@@ -27,7 +27,6 @@ pub struct AppSettings {
     pub global_hotkey_enabled: bool,
     pub global_hotkey: String,
     pub mini_hud_mode: bool,
-    #[serde(default)]
     pub auto_mini_hud: bool,
     pub mini_hud_always_on_top: bool,
     pub pinned_ports: HashSet<u16>,
@@ -56,7 +55,7 @@ impl Default for AppSettings {
             global_hotkey_enabled: true,
             global_hotkey: "Ctrl+Alt+P".to_string(),
             mini_hud_mode: false,
-            auto_mini_hud: false,
+            auto_mini_hud: true,
             mini_hud_always_on_top: true,
             pinned_ports,
             window_size: None,
@@ -389,18 +388,6 @@ pub fn render_settings_modal(
                 ui.add_space(Space::MD);
                 section_card(ui, &p, "MINI-HUD", |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Compact Floating Mini-HUD mode");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.checkbox(&mut settings.mini_hud_mode, "").changed() {
-                                settings.save();
-                                effects.mini_hud_changed = true;
-                                if settings.mini_hud_mode {
-                                    modal.open = false;
-                                }
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
                         ui.label("Auto Mini-HUD when minimized or in background");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.checkbox(&mut settings.auto_mini_hud, "").changed() {
@@ -450,7 +437,7 @@ pub fn render_settings_modal(
                 ui.add_space(Space::MD);
                 section_card(ui, &p, "SHORTCUTS", |ui| {
                     for (keys, desc) in [
-                        ("Ctrl+1 / 2 / 3 / 4", "Services / Ports / History / RAM"),
+                        ("Ctrl+1 / 2 / 4", "Services / Ports / RAM"),
                         ("Ctrl+K / Ctrl+Shift+P", "Command Palette"),
                         ("Ctrl+P", "Quick Jump to Port / Process / Service"),
                         ("Ctrl+K Ctrl+T", "Select Color Theme"),

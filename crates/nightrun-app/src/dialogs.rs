@@ -174,13 +174,17 @@ pub fn show_confirm_delete(ctx: &egui::Context, summary: &str) -> Option<bool> {
                     .color(p.text_dim),
             );
             ui.add_space(Space::XS);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::filled_button(ui, Some(Icon::Kill), "Delete", p.danger_fill).clicked() {
-                    result = Some(true);
-                }
-                if ui.button("Cancel").pointer().clicked() {
-                    result = Some(false);
-                }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::filled_button(ui, Some(Icon::Kill), "Delete", p.danger_fill)
+                        .clicked()
+                    {
+                        result = Some(true);
+                    }
+                    if ui.button("Cancel").pointer().clicked() {
+                        result = Some(false);
+                    }
+                });
             });
         });
     result
@@ -697,6 +701,21 @@ impl GroupDialog {
         }
     }
 
+    pub fn new_subgroup(parent: &str, color: ServiceColor) -> Self {
+        let norm = nightrun_core::model::normalize_group_path(parent);
+        Self {
+            original_name: None,
+            name: if norm.is_empty() {
+                String::new()
+            } else {
+                format!("{norm} / ")
+            },
+            color,
+            pinned: false,
+            error: None,
+        }
+    }
+
     pub fn rename(name: &str, color: ServiceColor, pinned: bool) -> Self {
         Self {
             original_name: Some(name.to_string()),
@@ -761,7 +780,7 @@ pub fn show_group_dialog(
                     let te = ui.add(
                         egui::TextEdit::singleline(&mut dlg.name)
                             .desired_width(250.0)
-                            .hint_text("e.g. Frontend, Backend, Scripts"),
+                            .hint_text("e.g. AI / Backend, Scripts"),
                     );
                     if dlg.name.is_empty() && dlg.original_name.is_none() {
                         te.request_focus();

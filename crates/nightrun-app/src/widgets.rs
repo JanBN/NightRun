@@ -32,7 +32,6 @@ pub enum Icon {
     Trash,
     Download,
     Folder,
-    History,
     Info,
     Copy,
     Pin,
@@ -50,6 +49,7 @@ pub enum Icon {
     FolderPlus,
     Sort,
     ExpandAll,
+    CollapseAll,
     More,
     Alert,
     Edit,
@@ -233,11 +233,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 thin,
             ));
         }
-        Icon::History => {
-            arc(0.0, 0.0, 5.0, -60.0, 230.0);
-            line(&[(-4.5, -5.0), (-4.5, -1.5), (-1.0, -1.5)]);
-            line(&[(0.0, -2.8), (0.0, 0.4), (2.2, 1.8)]);
-        }
         Icon::Info => {
             painter.circle_stroke(c, 5.4, thin);
             painter.circle_filled(at(0.0, -2.6), 0.9, color);
@@ -377,6 +372,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::ExpandAll => {
             line(&[(-3.2, -1.6), (0.0, -4.6), (3.2, -1.6)]);
             line(&[(-3.2, 1.6), (0.0, 4.6), (3.2, 1.6)]);
+        }
+        Icon::CollapseAll => {
+            line(&[(-3.2, -4.6), (0.0, -1.6), (3.2, -4.6)]);
+            line(&[(-3.2, 4.6), (0.0, 1.6), (3.2, 4.6)]);
         }
         Icon::More => {
             painter.circle_filled(at(-4.0, 0.0), 1.15, color);

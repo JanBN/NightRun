@@ -1,10 +1,8 @@
-//! Filtering, searching, multi-column sorting, and session change tracking.
+//! Filtering, searching, multi-column sorting, and new-port highlighting.
 use crate::model::{
-    FilterState, PortChangeEvent, PortChangeKind, PortEntry, PortKey, PortSnapshot, ProtoFilter,
-    SortColumn, SortDir,
+    FilterState, PortEntry, PortKey, PortSnapshot, ProtoFilter, SortColumn, SortDir,
 };
-use chrono::Local;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Filter and sort `entries` according to `filter`, returning references in display order.
 pub fn filter_and_sort<'a>(entries: &'a [PortEntry], filter: &FilterState) -> Vec<&'a PortEntry> {
@@ -119,71 +117,36 @@ fn cmp_entries(a: &PortEntry, b: &PortEntry, col: SortColumn) -> std::cmp::Order
     }
 }
 
-/// Compare two consecutive snapshots, annotate `is_new` and `first_seen_ms` on `current`,
-/// and return newly opened / closed listening endpoint events.
-pub fn diff_snapshots(
+/// Mark newly appeared ports in `current` relative to `previous` for highlight rendering.
+pub fn mark_new_ports(
     previous: Option<&PortSnapshot>,
     current: &mut PortSnapshot,
     now_ms: i64,
     highlight_window_ms: i64,
-) -> Vec<PortChangeEvent> {
+) {
     let Some(prev) = previous else {
         for e in &mut current.entries {
             e.first_seen_ms = now_ms;
             e.is_new = false;
         }
-        return Vec::new();
+        return;
     };
 
-    let prev_map: HashMap<PortKey, &PortEntry> = prev.entries.iter().map(|e| (e.key(), e)).collect();
-    let mut curr_keys: HashSet<PortKey> = HashSet::with_capacity(current.entries.len());
-    let mut events = Vec::new();
-    let ts = Local::now();
+    let prev_map: HashMap<PortKey, i64> = prev
+        .entries
+        .iter()
+        .map(|e| (e.key(), e.first_seen_ms))
+        .collect();
 
     for e in &mut current.entries {
-        let key = e.key();
-        curr_keys.insert(key.clone());
-        if let Some(old) = prev_map.get(&key) {
-            e.first_seen_ms = old.first_seen_ms;
-            e.is_new = now_ms.saturating_sub(old.first_seen_ms) < highlight_window_ms;
+        if let Some(&first_seen_ms) = prev_map.get(&e.key()) {
+            e.first_seen_ms = first_seen_ms;
+            e.is_new = now_ms.saturating_sub(first_seen_ms) < highlight_window_ms;
         } else {
             e.first_seen_ms = now_ms;
             e.is_new = true;
-            if e.state.is_listening() {
-                events.push(PortChangeEvent {
-                    timestamp: ts,
-                    kind: PortChangeKind::Opened,
-                    protocol: e.protocol,
-                    ip_version: e.ip_version,
-                    port: e.local_port,
-                    local_addr: e.local_addr.clone(),
-                    pid: e.pid,
-                    process_name: e.process_name.clone(),
-                    cmdline: e.cmdline.clone(),
-                    is_dev: e.is_dev,
-                });
-            }
         }
     }
-
-    for (key, old) in &prev_map {
-        if !curr_keys.contains(key) && old.state.is_listening() {
-            events.push(PortChangeEvent {
-                timestamp: ts,
-                kind: PortChangeKind::Closed,
-                protocol: old.protocol,
-                ip_version: old.ip_version,
-                port: old.local_port,
-                local_addr: old.local_addr.clone(),
-                pid: old.pid,
-                process_name: old.process_name.clone(),
-                cmdline: old.cmdline.clone(),
-                is_dev: old.is_dev,
-            });
-        }
-    }
-
-    events
 }
 
 #[cfg(test)]
@@ -269,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_detects_opened_and_closed_ports() {
+    fn mark_new_ports_highlights_newly_appeared_ports() {
         let mut prev = PortSnapshot::default();
         prev.entries.push(mk(3000, Protocol::Tcp, TcpState::Listen, "node.exe", 10, true, 100.0));
         prev.entries.push(mk(8080, Protocol::Tcp, TcpState::Listen, "api.exe", 20, true, 80.0));
@@ -278,10 +241,7 @@ mod tests {
         curr.entries.push(mk(3000, Protocol::Tcp, TcpState::Listen, "node.exe", 10, true, 100.0));
         curr.entries.push(mk(5173, Protocol::Tcp, TcpState::Listen, "vite.exe", 30, true, 120.0));
 
-        let events = diff_snapshots(Some(&prev), &mut curr, 8000, 5000);
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().any(|e| e.kind == PortChangeKind::Opened && e.port == 5173));
-        assert!(events.iter().any(|e| e.kind == PortChangeKind::Closed && e.port == 8080));
+        mark_new_ports(Some(&prev), &mut curr, 8000, 5000);
         assert!(!curr.entries[0].is_new);
         assert!(curr.entries[1].is_new);
     }

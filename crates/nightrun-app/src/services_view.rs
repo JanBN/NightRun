@@ -63,7 +63,9 @@ pub enum ServicesAction {
     CopyText { label: &'static str, text: String },
     // Group management
     NewGroup,
+    NewSubgroup(String),
     EditGroup(String),
+    MoveGroupIntoGroup { group: String, target_group: String },
     ToggleGroupPin(String),
     DeleteGroup(String),
     DeleteGroups(Vec<String>),
@@ -114,6 +116,10 @@ enum DropTarget {
         group: String,
         rect: Rect,
     },
+    GroupIntoGroup {
+        target_group: String,
+        rect: Rect,
+    },
     ServiceSlot {
         target_id: String,
         target_group: Option<String>,
@@ -156,8 +162,6 @@ pub struct ServicesUiState {
     pub sidebar_collapsed: bool,
     pub ports_tab_open: bool,
     pub ports_tab_active: bool,
-    pub history_tab_open: bool,
-    pub history_tab_active: bool,
     pub ram_tab_open: bool,
     pub ram_tab_active: bool,
     drag: Option<TreeDrag>,
@@ -173,7 +177,7 @@ pub struct ServicesUiState {
     last_content_rect: Option<Rect>,
     /// Services of recently closed run tabs (for Ctrl+Shift+T).
     pub closed_run_services: Vec<String>,
-    last_tab_focus: Option<(Option<u64>, bool, bool, bool, usize)>,
+    last_tab_focus: Option<(Option<u64>, bool, bool, usize)>,
 }
 
 impl Default for ServicesUiState {
@@ -203,8 +207,6 @@ impl Default for ServicesUiState {
             sidebar_collapsed: false,
             ports_tab_open: false,
             ports_tab_active: false,
-            history_tab_open: false,
-            history_tab_active: false,
             ram_tab_open: false,
             ram_tab_active: false,
             drag: None,
@@ -308,11 +310,11 @@ impl ServicesUiState {
 }
 
 fn normalized_group(raw: &str) -> String {
-    let t = raw.trim();
+    let t = nightrun_core::model::normalize_group_path(raw);
     if t.is_empty() {
         "Ungrouped".to_string()
     } else {
-        t.to_string()
+        t
     }
 }
 
@@ -1257,6 +1259,19 @@ fn matches_service(
     if q.is_empty() {
         return true;
     }
+    if state.view.search_groups_only {
+        let levels = state.view.effective_levels();
+        if levels.is_empty() {
+            return normalized_group(&svc.group)
+                .to_ascii_lowercase()
+                .contains(q);
+        }
+        return levels.iter().any(|&dim| {
+            group_key_for(svc, manager, dim, &state.view)
+                .to_ascii_lowercase()
+                .contains(q)
+        });
+    }
     let live_port = services::find_live_port(svc, rt, snapshot).map(|e| e.local_port.to_string());
     svc.name.to_ascii_lowercase().contains(q)
         || svc.command.to_ascii_lowercase().contains(q)
@@ -1453,7 +1468,6 @@ pub fn show(
     state: &mut ServicesUiState,
     actions: &mut Vec<ServicesAction>,
     render_ports: impl FnOnce(&mut Ui),
-    render_history: impl FnOnce(&mut Ui),
     render_ram: impl FnOnce(&mut Ui),
 ) {
     let p = Palette::of(ui);
@@ -1572,36 +1586,35 @@ pub fn show(
                                         actions.push(ServicesAction::ViewConfigChanged);
                                     }
 
-                                    // Expand / Collapse all toggle
-                                    let all_groups = state.existing_groups(services_list);
-                                    let any_expanded = all_groups
-                                        .iter()
-                                        .any(|g| !state.view.collapsed_groups.contains(g));
+                                    // Separate Expand All & Collapse All buttons
                                     if paint_toolbar_icon_btn(
                                         ui,
                                         Icon::ExpandAll,
-                                        if any_expanded {
-                                            "Collapse all groups"
-                                        } else {
-                                            "Expand all groups"
-                                        },
+                                        "Expand all groups",
                                         false,
                                         None,
                                     )
                                     .clicked()
                                     {
-                                        if any_expanded {
-                                            for g in all_groups {
-                                                state.view.collapsed_groups.insert(g);
-                                            }
-                                            for r in ServiceRunner::ALL {
-                                                state
-                                                    .view
-                                                    .collapsed_groups
-                                                    .insert(format!("status:{}", r.badge()));
-                                            }
-                                        } else {
-                                            state.view.collapsed_groups.clear();
+                                        state.view.collapsed_groups.clear();
+                                        actions.push(ServicesAction::ViewConfigChanged);
+                                    }
+                                    if paint_toolbar_icon_btn(
+                                        ui,
+                                        Icon::CollapseAll,
+                                        "Collapse all groups",
+                                        false,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        for g in collect_all_group_path_keys(
+                                            services_list,
+                                            manager,
+                                            snapshot,
+                                            state,
+                                        ) {
+                                            state.view.collapsed_groups.insert(g);
                                         }
                                         actions.push(ServicesAction::ViewConfigChanged);
                                     }
@@ -1631,7 +1644,12 @@ pub fn show(
                                             ui.close();
                                         }
                                         if ui.button("Collapse All Groups").clicked() {
-                                            for g in state.existing_groups(services_list) {
+                                            for g in collect_all_group_path_keys(
+                                                services_list,
+                                                manager,
+                                                snapshot,
+                                                state,
+                                            ) {
                                                 state.view.collapsed_groups.insert(g);
                                             }
                                             actions.push(ServicesAction::ViewConfigChanged);
@@ -1822,13 +1840,49 @@ pub fn show(
                         .inner_margin(Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let has_query = !state.search.trim().is_empty();
                             let prev_search = state.search.clone();
-                            widgets::clearable_text_edit(
-                                ui,
-                                &mut state.search,
-                                Some(ui.available_width()),
-                                |te| te.hint_text("Search services, commands, ports…"),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let toggle_reserve = if has_query {
+                                    24.0 + ui.spacing().item_spacing.x
+                                } else {
+                                    0.0
+                                };
+                                let input_w = (ui.available_width() - toggle_reserve).max(60.0);
+                                let hint = if state.view.search_groups_only {
+                                    "Search groups only…"
+                                } else {
+                                    "Search services, commands, ports…"
+                                };
+                                widgets::clearable_text_edit(
+                                    ui,
+                                    &mut state.search,
+                                    Some(input_w),
+                                    |te| te.hint_text(hint),
+                                );
+                                if has_query {
+                                    let groups_only = state.view.search_groups_only;
+                                    let tooltip = if groups_only {
+                                        "Only search in groups (click to search all)"
+                                    } else {
+                                        "Search all (click to only search in groups)"
+                                    };
+                                    if paint_toolbar_icon_btn(
+                                        ui,
+                                        Icon::Folder,
+                                        tooltip,
+                                        groups_only,
+                                        groups_only.then_some(p.accent),
+                                    )
+                                    .clicked()
+                                    {
+                                        state.view.search_groups_only =
+                                            !state.view.search_groups_only;
+                                        actions.push(ServicesAction::ViewConfigChanged);
+                                    }
+                                }
+                            });
                             if state.search != prev_search {
                                 state.view.search = state.search.clone();
                                 actions.push(ServicesAction::ViewConfigChanged);
@@ -2082,7 +2136,20 @@ pub fn show(
                                     svc.pinned
                                         || levels.iter().any(|&dim| {
                                             let key = group_key_for(svc, manager, dim, &state.view);
-                                            state.is_dim_group_pinned(dim, &key)
+                                            if state.is_dim_group_pinned(dim, &key) {
+                                                return true;
+                                            }
+                                            if matches!(dim, ServiceGroupBy::Group | ServiceGroupBy::Directory) {
+                                                let segs = split_hierarchical_segments(dim, &key);
+                                                let mut prefix = String::new();
+                                                for seg in segs.iter().take(segs.len().saturating_sub(1)) {
+                                                    prefix = join_hierarchical_key(dim, &prefix, seg, &state.view);
+                                                    if state.is_dim_group_pinned(dim, &prefix) {
+                                                        return true;
+                                                    }
+                                                }
+                                            }
+                                            false
                                         })
                                 };
                                 let (pinned_svcs, unpinned_svcs): (
@@ -2167,6 +2234,7 @@ pub fn show(
                                                 &pinned_svcs,
                                                 &levels,
                                                 0,
+                                                0,
                                                 "__pinned__",
                                                 None,
                                                 base_x,
@@ -2222,6 +2290,7 @@ pub fn show(
                                         &unpinned_svcs,
                                         &levels,
                                         0,
+                                        0,
                                         "",
                                         None,
                                         base_x,
@@ -2245,7 +2314,8 @@ pub fn show(
                     // Paint active drag indicator & handle drop
                     if let Some(target) = &drop_target {
                         match target {
-                            DropTarget::IntoGroup { rect, .. } => {
+                            DropTarget::IntoGroup { rect, .. }
+                            | DropTarget::GroupIntoGroup { rect, .. } => {
                                 ui.painter().rect_filled(
                                     *rect,
                                     4.0,
@@ -2299,6 +2369,22 @@ pub fn show(
                                             id,
                                             target_id,
                                             after,
+                                            target_group,
+                                        });
+                                    }
+                                }
+                                (
+                                    TreeDrag::Group(group),
+                                    DropTarget::GroupIntoGroup { target_group, .. },
+                                ) => {
+                                    if group != target_group
+                                        && !nightrun_core::model::is_group_or_descendant(
+                                            &target_group,
+                                            &group,
+                                        )
+                                    {
+                                        actions.push(ServicesAction::MoveGroupIntoGroup {
+                                            group,
                                             target_group,
                                         });
                                     }
@@ -2439,17 +2525,13 @@ pub fn show(
             // Render NightDB-style Run Tab Bar whenever at least 1 tab exists
             if !manager.runs.is_empty()
                 || state.ports_tab_open
-                || state.history_tab_open
                 || state.ram_tab_open
             {
                 render_run_tab_bar(ui, services_list, manager, snapshot, state, &p, actions);
             }
 
             let ports_tab_active = state.ports_tab_open && state.ports_tab_active;
-            let history_tab_active =
-                !ports_tab_active && state.history_tab_open && state.history_tab_active;
             let ram_tab_active = !ports_tab_active
-                && !history_tab_active
                 && state.ram_tab_open
                 && state.ram_tab_active;
             let active_run = state.active_run_id.and_then(|id| manager.run(id));
@@ -2465,10 +2547,6 @@ pub fn show(
             if ports_tab_active {
                 ui.vertical(|ui| {
                     render_ports(ui);
-                });
-            } else if history_tab_active {
-                ui.vertical(|ui| {
-                    render_history(ui);
                 });
             } else if ram_tab_active {
                 ui.vertical(|ui| {
@@ -2607,7 +2685,13 @@ pub fn show(
                                 .color(p.text_dim),
                             );
                             ui.add_space(18.0);
-                            ui.horizontal(|ui| {
+                            let row_id = ui.make_persistent_id("welcome_empty_actions_w");
+                            let cached_w =
+                                ui.ctx().data(|d| d.get_temp::<f32>(row_id)).unwrap_or(290.0);
+                            let pad = ((ui.available_width() - cached_w) * 0.5).max(0.0);
+                            let resp = ui.horizontal(|ui| {
+                                ui.add_space(pad);
+                                let start_x = ui.cursor().left();
                                 if widgets::primary_button(ui, Some(Icon::Plus), "Add Service")
                                     .clicked()
                                 {
@@ -2619,7 +2703,20 @@ pub fn show(
                                 if ui.button("New Group").clicked() {
                                     actions.push(ServicesAction::NewGroup);
                                 }
+                                (ui.cursor().left() - start_x - ui.spacing().item_spacing.x)
+                                    .max(0.0)
                             });
+                            let measured_w = resp.inner;
+                            if (measured_w - cached_w).abs() > 0.5 {
+                                ui.ctx().data_mut(|d| d.insert_temp(row_id, measured_w));
+                                ui.ctx().request_repaint();
+                            }
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("Drag & drop folders or scripts here to import")
+                                    .size(TextSize::XS)
+                                    .color(p.text_dim),
+                            );
                         });
                     });
             }
@@ -2635,11 +2732,335 @@ pub fn show(
     }
 }
 
+fn split_hierarchical_segments(dim: ServiceGroupBy, key: &str) -> Vec<String> {
+    match dim {
+        ServiceGroupBy::Group => {
+            if key.is_empty() || key == "Ungrouped" {
+                vec!["Ungrouped".to_string()]
+            } else {
+                nightrun_core::model::group_segments(key)
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }
+        }
+        ServiceGroupBy::Directory => {
+            if key.is_empty() || key == "(No Directory)" {
+                vec!["(No Directory)".to_string()]
+            } else {
+                let segs: Vec<String> = key
+                    .split(['\\', '/'])
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                if segs.is_empty() {
+                    vec![key.to_string()]
+                } else {
+                    segs
+                }
+            }
+        }
+        _ => vec![key.to_string()],
+    }
+}
+
+fn join_hierarchical_key(
+    dim: ServiceGroupBy,
+    prefix: &str,
+    seg: &str,
+    view: &ServiceViewConfig,
+) -> String {
+    if prefix.is_empty() {
+        seg.to_string()
+    } else if dim == ServiceGroupBy::Group {
+        format!("{prefix} / {seg}")
+    } else if dim == ServiceGroupBy::Directory {
+        let sep = if view.dir_forward_slash { "/" } else { "\\" };
+        format!("{prefix}{sep}{seg}")
+    } else {
+        format!("{prefix} / {seg}")
+    }
+}
+
+/// Collects every `path_key` rendered by the group tree in the current view so
+/// "Collapse all groups" collapses top-level, nested, directory, and multi-level groups.
+fn collect_all_group_path_keys(
+    services_list: &[DevServiceConfig],
+    manager: &ServiceManager,
+    snapshot: &PortSnapshot,
+    state: &ServicesUiState,
+) -> Vec<String> {
+    let levels = state.view.effective_levels();
+    if levels.is_empty() {
+        return Vec::new();
+    }
+
+    let q = state.search.trim().to_ascii_lowercase();
+    let existing_groups = state.existing_groups(services_list);
+    let filtered: Vec<&DevServiceConfig> = services_list
+        .iter()
+        .filter(|s| matches_service(s, manager, snapshot, state, &q))
+        .collect();
+
+    let show_empty_top_groups = levels.first() == Some(&ServiceGroupBy::Group)
+        && !state.has_active_filters()
+        && !state.view.hide_empty_groups
+        && !existing_groups.is_empty();
+
+    let is_svc_or_group_pinned = |svc: &DevServiceConfig| -> bool {
+        svc.pinned
+            || levels.iter().any(|&dim| {
+                let key = group_key_for(svc, manager, dim, &state.view);
+                if state.is_dim_group_pinned(dim, &key) {
+                    return true;
+                }
+                if matches!(dim, ServiceGroupBy::Group | ServiceGroupBy::Directory) {
+                    let segs = split_hierarchical_segments(dim, &key);
+                    let mut prefix = String::new();
+                    for seg in segs.iter().take(segs.len().saturating_sub(1)) {
+                        prefix = join_hierarchical_key(dim, &prefix, seg, &state.view);
+                        if state.is_dim_group_pinned(dim, &prefix) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+    };
+
+    let (pinned_svcs, unpinned_svcs): (Vec<&DevServiceConfig>, Vec<&DevServiceConfig>) =
+        if state.view.pin_favorites {
+            filtered
+                .iter()
+                .copied()
+                .partition(|s| is_svc_or_group_pinned(s))
+        } else {
+            (Vec::new(), filtered)
+        };
+
+    let (pinned_empty_groups, unpinned_existing_groups): (Vec<String>, Vec<String>) =
+        if state.view.pin_favorites {
+            existing_groups
+                .iter()
+                .cloned()
+                .partition(|g| state.group_pinned(g))
+        } else {
+            (Vec::new(), existing_groups)
+        };
+
+    let mut out = Vec::new();
+    if !pinned_svcs.is_empty() || (show_empty_top_groups && !pinned_empty_groups.is_empty()) {
+        collect_group_path_keys_level(
+            &pinned_svcs,
+            &levels,
+            0,
+            "__pinned__",
+            manager,
+            state,
+            &pinned_empty_groups,
+            &mut out,
+        );
+    }
+    if !unpinned_svcs.is_empty() || (show_empty_top_groups && !unpinned_existing_groups.is_empty()) {
+        collect_group_path_keys_level(
+            &unpinned_svcs,
+            &levels,
+            0,
+            "",
+            manager,
+            state,
+            &unpinned_existing_groups,
+            &mut out,
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_group_path_keys_level<'a>(
+    items: &[&'a DevServiceConfig],
+    levels: &[ServiceGroupBy],
+    level_idx: usize,
+    parent_key: &str,
+    manager: &ServiceManager,
+    state: &ServicesUiState,
+    existing_groups: &[String],
+    out: &mut Vec<String>,
+) {
+    let dim = levels[level_idx];
+    if matches!(dim, ServiceGroupBy::Group | ServiceGroupBy::Directory) {
+        collect_hierarchical_group_path_keys(
+            items,
+            levels,
+            level_idx,
+            "",
+            parent_key,
+            manager,
+            state,
+            existing_groups,
+            out,
+        );
+        return;
+    }
+
+    let mut grouped: HashMap<String, Vec<&'a DevServiceConfig>> = HashMap::new();
+    for svc in items {
+        let display = group_key_for(svc, manager, dim, &state.view);
+        grouped.entry(display).or_default().push(*svc);
+    }
+
+    for (gname, sub_items) in grouped {
+        let path_key = if parent_key.is_empty() {
+            gname
+        } else {
+            format!("{parent_key}\u{1f}{gname}")
+        };
+        out.push(path_key.clone());
+        if level_idx + 1 < levels.len() {
+            collect_group_path_keys_level(
+                &sub_items,
+                levels,
+                level_idx + 1,
+                &path_key,
+                manager,
+                state,
+                existing_groups,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_hierarchical_group_path_keys<'a>(
+    items: &[&'a DevServiceConfig],
+    levels: &[ServiceGroupBy],
+    level_idx: usize,
+    prefix: &str,
+    parent_key: &str,
+    manager: &ServiceManager,
+    state: &ServicesUiState,
+    existing_groups: &[String],
+    out: &mut Vec<String>,
+) {
+    let dim = levels[level_idx];
+    let prefix_segs: Vec<String> = if prefix.is_empty() {
+        Vec::new()
+    } else {
+        split_hierarchical_segments(dim, prefix)
+    };
+    let prefix_len = prefix_segs.len();
+
+    let segs_match_prefix = |segs: &[String]| -> bool {
+        if segs.len() <= prefix_len {
+            return false;
+        }
+        if dim == ServiceGroupBy::Directory && state.view.dir_case_insensitive {
+            segs[..prefix_len]
+                .iter()
+                .zip(prefix_segs.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        } else {
+            segs[..prefix_len] == prefix_segs[..]
+        }
+    };
+
+    let mut grouped: HashMap<String, HierBucket<'a>> = HashMap::new();
+
+    if dim == ServiceGroupBy::Group
+        && !state.has_active_filters()
+        && !state.view.hide_empty_groups
+    {
+        for g in existing_groups {
+            let segs = split_hierarchical_segments(dim, g);
+            if !segs_match_prefix(&segs) {
+                continue;
+            }
+            let seg = &segs[prefix_len];
+            let full_key = join_hierarchical_key(dim, prefix, seg, &state.view);
+            let entry = grouped.entry(seg.clone()).or_insert_with(|| HierBucket {
+                display_seg: seg.clone(),
+                full_key,
+                all_items: Vec::new(),
+                direct_items: Vec::new(),
+                has_children: false,
+            });
+            if segs.len() > prefix_len + 1 {
+                entry.has_children = true;
+            }
+        }
+    }
+
+    for svc in items {
+        let raw_key = group_key_for(svc, manager, dim, &state.view);
+        let segs = split_hierarchical_segments(dim, &raw_key);
+        if !segs_match_prefix(&segs) {
+            continue;
+        }
+        let seg = &segs[prefix_len];
+        let bucket_key = if dim == ServiceGroupBy::Directory && state.view.dir_case_insensitive {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.clone()
+        };
+        let full_key = join_hierarchical_key(dim, prefix, seg, &state.view);
+        let entry = grouped.entry(bucket_key).or_insert_with(|| HierBucket {
+            display_seg: seg.clone(),
+            full_key,
+            all_items: Vec::new(),
+            direct_items: Vec::new(),
+            has_children: false,
+        });
+        entry.all_items.push(*svc);
+        if segs.len() == prefix_len + 1 {
+            entry.direct_items.push(*svc);
+        } else {
+            entry.has_children = true;
+        }
+    }
+
+    for b in grouped.into_values() {
+        let path_key = if parent_key.is_empty() {
+            b.full_key.clone()
+        } else {
+            format!("{parent_key}\u{1f}{}", b.display_seg)
+        };
+        out.push(path_key.clone());
+
+        if b.has_children {
+            collect_hierarchical_group_path_keys(
+                &b.all_items,
+                levels,
+                level_idx,
+                &b.full_key,
+                &path_key,
+                manager,
+                state,
+                existing_groups,
+                out,
+            );
+        }
+        if !b.direct_items.is_empty() && level_idx + 1 < levels.len() {
+            collect_group_path_keys_level(
+                &b.direct_items,
+                levels,
+                level_idx + 1,
+                &path_key,
+                manager,
+                state,
+                existing_groups,
+                out,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_group_level<'a>(
     ui: &mut Ui,
     items: &[&'a DevServiceConfig],
     levels: &[ServiceGroupBy],
+    level_idx: usize,
     depth: usize,
     parent_key: &str,
     parent_custom_group: Option<&str>,
@@ -2654,28 +3075,36 @@ fn render_group_level<'a>(
     drop_target: &mut Option<DropTarget>,
     actions: &mut Vec<ServicesAction>,
 ) {
-    let dim = levels[depth];
-    let mut grouped: HashMap<String, (String, Vec<&'a DevServiceConfig>)> = HashMap::new();
-
-    if depth == 0
-        && dim == ServiceGroupBy::Group
-        && !state.has_active_filters()
-        && !state.view.hide_empty_groups
-    {
-        for g in existing_groups {
-            grouped
-                .entry(g.clone())
-                .or_insert_with(|| (g.clone(), Vec::new()));
-        }
+    let dim = levels[level_idx];
+    if matches!(dim, ServiceGroupBy::Group | ServiceGroupBy::Directory) {
+        render_hierarchical_group_level(
+            ui,
+            items,
+            levels,
+            level_idx,
+            depth,
+            "",
+            parent_key,
+            parent_custom_group,
+            base_x,
+            q,
+            manager,
+            snapshot,
+            state,
+            existing_groups,
+            p,
+            pointer_pos,
+            drop_target,
+            actions,
+        );
+        return;
     }
+
+    let mut grouped: HashMap<String, (String, Vec<&'a DevServiceConfig>)> = HashMap::new();
 
     for svc in items {
         let display = group_key_for(svc, manager, dim, &state.view);
-        let bucket_key = if dim == ServiceGroupBy::Directory && state.view.dir_case_insensitive {
-            display.to_ascii_lowercase()
-        } else {
-            display.clone()
-        };
+        let bucket_key = display.clone();
         let entry = grouped
             .entry(bucket_key)
             .or_insert_with(|| (display, Vec::new()));
@@ -2745,8 +3174,9 @@ fn render_group_level<'a>(
                 None
             };
 
-            let row_rect = render_group_row(
+            let _row_rect = render_group_row(
                 ui,
+                &gname,
                 &gname,
                 &path_key,
                 dim,
@@ -2764,53 +3194,16 @@ fn render_group_level<'a>(
                 actions,
             );
 
-            // Drag & drop targets for custom Group rows
-            if let (Some(drag), Some(pos)) = (&state.drag, pointer_pos)
-                && row_rect.contains(pos)
-            {
-                match drag {
-                    TreeDrag::Service(_) if dim == ServiceGroupBy::Group => {
-                        *drop_target = Some(DropTarget::IntoGroup {
-                            group: gname.clone(),
-                            rect: row_rect,
-                        });
-                    }
-                    TreeDrag::Group(src_g)
-                        if depth == 0
-                            && dim == ServiceGroupBy::Group
-                            && src_g != &gname
-                            && state.group_pinned(src_g) == state.group_pinned(&gname) =>
-                    {
-                        let after = pos.y > row_rect.center().y;
-                        *drop_target = Some(DropTarget::GroupSlot {
-                            target_group: gname.clone(),
-                            after,
-                            line_y: if after {
-                                row_rect.bottom()
-                            } else {
-                                row_rect.top()
-                            },
-                            left: row_rect.left() + 8.0,
-                            right: row_rect.right() - 8.0,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-
             if open {
-                let next_custom_group = if dim == ServiceGroupBy::Group {
-                    Some(gname.as_str())
-                } else {
-                    parent_custom_group
-                };
+                let next_custom_group = parent_custom_group;
 
-                if depth + 1 < levels.len() {
+                if level_idx + 1 < levels.len() {
                     if !sub_items.is_empty() {
                         render_group_level(
                             ui,
                             &sub_items,
                             levels,
+                            level_idx + 1,
                             depth + 1,
                             &path_key,
                             next_custom_group,
@@ -2849,9 +3242,319 @@ fn render_group_level<'a>(
     }
 }
 
+struct HierBucket<'a> {
+    display_seg: String,
+    full_key: String,
+    all_items: Vec<&'a DevServiceConfig>,
+    direct_items: Vec<&'a DevServiceConfig>,
+    has_children: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hierarchical_group_level<'a>(
+    ui: &mut Ui,
+    items: &[&'a DevServiceConfig],
+    levels: &[ServiceGroupBy],
+    level_idx: usize,
+    depth: usize,
+    prefix: &str,
+    parent_key: &str,
+    parent_custom_group: Option<&str>,
+    base_x: f32,
+    q: &str,
+    manager: &ServiceManager,
+    snapshot: &PortSnapshot,
+    state: &mut ServicesUiState,
+    existing_groups: &[String],
+    p: &Palette,
+    pointer_pos: Option<Pos2>,
+    drop_target: &mut Option<DropTarget>,
+    actions: &mut Vec<ServicesAction>,
+) {
+    let dim = levels[level_idx];
+    let prefix_segs: Vec<String> = if prefix.is_empty() {
+        Vec::new()
+    } else {
+        split_hierarchical_segments(dim, prefix)
+    };
+    let prefix_len = prefix_segs.len();
+
+    let segs_match_prefix = |segs: &[String]| -> bool {
+        if segs.len() <= prefix_len {
+            return false;
+        }
+        if dim == ServiceGroupBy::Directory && state.view.dir_case_insensitive {
+            segs[..prefix_len]
+                .iter()
+                .zip(prefix_segs.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        } else {
+            segs[..prefix_len] == prefix_segs[..]
+        }
+    };
+
+    let mut grouped: HashMap<String, HierBucket<'a>> = HashMap::new();
+
+    if dim == ServiceGroupBy::Group
+        && !state.has_active_filters()
+        && !state.view.hide_empty_groups
+    {
+        for g in existing_groups {
+            let segs = split_hierarchical_segments(dim, g);
+            if !segs_match_prefix(&segs) {
+                continue;
+            }
+            let seg = &segs[prefix_len];
+            let full_key = join_hierarchical_key(dim, prefix, seg, &state.view);
+            let entry = grouped.entry(seg.clone()).or_insert_with(|| HierBucket {
+                display_seg: seg.clone(),
+                full_key,
+                all_items: Vec::new(),
+                direct_items: Vec::new(),
+                has_children: false,
+            });
+            if segs.len() > prefix_len + 1 {
+                entry.has_children = true;
+            }
+        }
+    }
+
+    for svc in items {
+        let raw_key = group_key_for(svc, manager, dim, &state.view);
+        let segs = split_hierarchical_segments(dim, &raw_key);
+        if !segs_match_prefix(&segs) {
+            continue;
+        }
+        let seg = &segs[prefix_len];
+        let bucket_key = if dim == ServiceGroupBy::Directory && state.view.dir_case_insensitive {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.clone()
+        };
+        let full_key = join_hierarchical_key(dim, prefix, seg, &state.view);
+        let entry = grouped.entry(bucket_key).or_insert_with(|| HierBucket {
+            display_seg: seg.clone(),
+            full_key,
+            all_items: Vec::new(),
+            direct_items: Vec::new(),
+            has_children: false,
+        });
+        entry.all_items.push(*svc);
+        if segs.len() == prefix_len + 1 {
+            entry.direct_items.push(*svc);
+        } else {
+            entry.has_children = true;
+        }
+    }
+
+    let mut buckets: Vec<HierBucket<'a>> = grouped.into_values().collect();
+    buckets.sort_by(|a, b| {
+        group_order_rank(&a.full_key, state, dim).cmp(&group_order_rank(&b.full_key, state, dim))
+    });
+
+    let (pinned_buckets, unpinned_buckets): (Vec<HierBucket<'a>>, Vec<HierBucket<'a>>) = buckets
+        .into_iter()
+        .partition(|b| state.is_dim_group_pinned(dim, &b.full_key));
+
+    let has_pinned = !pinned_buckets.is_empty();
+    let has_unpinned = !unpinned_buckets.is_empty();
+    let sections = [pinned_buckets, unpinned_buckets];
+
+    for (sec_idx, section_buckets) in sections.into_iter().enumerate() {
+        if section_buckets.is_empty() {
+            continue;
+        }
+        if sec_idx == 1 && has_pinned && has_unpinned {
+            let (sep_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+            let line_y = sep_rect.center().y;
+            let inset = 8.0 + depth as f32 * INDENT;
+            ui.painter().line_segment(
+                [
+                    pos2(sep_rect.left() + inset, line_y),
+                    pos2(sep_rect.right() - 8.0, line_y),
+                ],
+                Stroke::new(1.0, p.border),
+            );
+        }
+
+        for b in section_buckets {
+            let path_key = if parent_key.is_empty() {
+                b.full_key.clone()
+            } else {
+                format!("{parent_key}\u{1f}{}", b.display_seg)
+            };
+            let grp_running = b
+                .all_items
+                .iter()
+                .filter(|s| manager.state(&s.id).is_active())
+                .count();
+            let grp_errors = b
+                .all_items
+                .iter()
+                .filter(|s| manager.runtime(&s.id).is_some_and(|r| r.has_errors()))
+                .count();
+            let grp_ids: Vec<String> = b.all_items.iter().map(|s| s.id.clone()).collect();
+            let open = !state.view.collapsed_groups.contains(&path_key) || !q.is_empty();
+            let folder_color = group_folder_color(&b.full_key, state, dim, p);
+
+            let dir_full_path = if dim == ServiceGroupBy::Directory {
+                b.all_items
+                    .iter()
+                    .map(|s| s.working_dir.trim())
+                    .find(|d| !d.is_empty())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
+
+            let row_rect = render_group_row(
+                ui,
+                &b.display_seg,
+                &b.full_key,
+                &path_key,
+                dim,
+                depth,
+                base_x,
+                folder_color,
+                b.all_items.len(),
+                grp_running,
+                grp_errors,
+                open,
+                &grp_ids,
+                dir_full_path.as_deref(),
+                state,
+                p,
+                actions,
+            );
+
+            // Drag & drop targets for custom Group rows
+            if let (Some(drag), Some(pos)) = (&state.drag, pointer_pos)
+                && row_rect.contains(pos)
+                && dim == ServiceGroupBy::Group
+            {
+                match drag {
+                    TreeDrag::Service(_) => {
+                        *drop_target = Some(DropTarget::IntoGroup {
+                            group: b.full_key.clone(),
+                            rect: row_rect,
+                        });
+                    }
+                    TreeDrag::Group(src_g)
+                        if src_g != &b.full_key
+                            && !nightrun_core::model::is_group_or_descendant(
+                                &b.full_key,
+                                src_g,
+                            ) =>
+                    {
+                        let edge_h = (row_rect.height() * 0.25).max(4.0);
+                        let in_top_edge = pos.y < row_rect.top() + edge_h;
+                        let in_bottom_edge = pos.y > row_rect.bottom() - edge_h;
+                        if (in_top_edge || in_bottom_edge)
+                            && state.group_pinned(src_g) == state.group_pinned(&b.full_key)
+                        {
+                            let after = in_bottom_edge;
+                            *drop_target = Some(DropTarget::GroupSlot {
+                                target_group: b.full_key.clone(),
+                                after,
+                                line_y: if after {
+                                    row_rect.bottom()
+                                } else {
+                                    row_rect.top()
+                                },
+                                left: row_rect.left() + 8.0 + depth as f32 * INDENT,
+                                right: row_rect.right() - 8.0,
+                            });
+                        } else if b.full_key != "Ungrouped" {
+                            *drop_target = Some(DropTarget::GroupIntoGroup {
+                                target_group: b.full_key.clone(),
+                                rect: row_rect,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if open {
+                let next_custom_group = if dim == ServiceGroupBy::Group {
+                    Some(b.full_key.as_str())
+                } else {
+                    parent_custom_group
+                };
+
+                if b.has_children {
+                    render_hierarchical_group_level(
+                        ui,
+                        &b.all_items,
+                        levels,
+                        level_idx,
+                        depth + 1,
+                        &b.full_key,
+                        &path_key,
+                        next_custom_group,
+                        base_x,
+                        q,
+                        manager,
+                        snapshot,
+                        state,
+                        existing_groups,
+                        p,
+                        pointer_pos,
+                        drop_target,
+                        actions,
+                    );
+                }
+
+                if !b.direct_items.is_empty() {
+                    if level_idx + 1 < levels.len() {
+                        render_group_level(
+                            ui,
+                            &b.direct_items,
+                            levels,
+                            level_idx + 1,
+                            depth + 1,
+                            &path_key,
+                            next_custom_group,
+                            base_x,
+                            q,
+                            manager,
+                            snapshot,
+                            state,
+                            existing_groups,
+                            p,
+                            pointer_pos,
+                            drop_target,
+                            actions,
+                        );
+                    } else {
+                        for svc in b.direct_items {
+                            render_service_row(
+                                ui,
+                                svc,
+                                depth + 1,
+                                next_custom_group,
+                                manager,
+                                snapshot,
+                                state,
+                                existing_groups,
+                                p,
+                                pointer_pos,
+                                drop_target,
+                                actions,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_group_row(
     ui: &mut Ui,
+    display_name: &str,
     name: &str,
     path_key: &str,
     group_by: ServiceGroupBy,
@@ -2874,7 +3577,7 @@ fn render_group_row(
         state.visible_groups_order.push(name.to_string());
     }
     let is_group_selected = is_custom_group && state.selected_groups.contains(name);
-    let can_drag = depth == 0 && is_custom_group;
+    let can_drag = is_custom_group && name != "Ungrouped";
     let sense = if can_drag {
         Sense::click_and_drag()
     } else {
@@ -2941,7 +3644,7 @@ fn render_group_row(
     };
     let name_galley = layout_single_line_truncated(
         ui.painter(),
-        name,
+        display_name,
         semibold(font_sz),
         text_col,
         max_name_w,
@@ -3154,6 +3857,10 @@ fn render_group_row(
                 ui.set_min_width(175.0);
                 if ui.button("＋  New Service in Group").clicked() {
                     actions.push(ServicesAction::AddNewInGroup(name.to_string()));
+                    ui.close();
+                }
+                if name != "Ungrouped" && ui.button("＋  New Subgroup…").clicked() {
+                    actions.push(ServicesAction::NewSubgroup(name.to_string()));
                     ui.close();
                 }
                 if !group_ids.is_empty() {
@@ -3746,7 +4453,6 @@ fn render_service_row(
             state.service_selection_anchor = Some(svc.id.clone());
             state.selected_id = Some(svc.id.clone());
             state.ports_tab_active = false;
-            state.history_tab_active = false;
             state.ram_tab_active = false;
             if let Some(latest) = manager.latest_run_for_service(&svc.id) {
                 state.active_run_id = Some(latest.run_id);
@@ -3978,7 +4684,7 @@ fn render_service_row(
     }
 }
 
-/// Render a workbench tab for built-in views (Ports, Session History).
+/// Render a workbench tab for built-in views (Ports, RAM Usage).
 /// Returns `(clicked, closed)`.
 fn render_special_tab(
     ui: &mut Ui,
@@ -4140,7 +4846,6 @@ fn render_run_tab_bar(
                     state.selected_id = Some(r.service_id.clone());
                 }
                 state.ports_tab_active = false;
-                state.history_tab_active = false;
                 state.ram_tab_active = false;
             }
         }
@@ -4172,7 +4877,6 @@ fn render_run_tab_bar(
     let focus_key = (
         state.active_run_id,
         state.ports_tab_open && state.ports_tab_active,
-        state.history_tab_open && state.history_tab_active,
         state.ram_tab_open && state.ram_tab_active,
         manager.runs.len(),
     );
@@ -4213,7 +4917,6 @@ fn render_run_tab_bar(
                                 let total_tabs = manager.runs.len();
                                 let special_active = (state.ports_tab_open
                                     && state.ports_tab_active)
-                                    || (state.history_tab_open && state.history_tab_active)
                                     || (state.ram_tab_open && state.ram_tab_active);
                                 for (gname, gidx) in &group_order {
                                     let gcol = color_rgb(state.group_color(gname));
@@ -4345,7 +5048,6 @@ fn render_run_tab_bar(
                                                 state.active_run_id = Some(run.run_id);
                                                 state.selected_id = Some(run.service_id.clone());
                                                 state.ports_tab_active = false;
-                                                state.history_tab_active = false;
                                                 state.ram_tab_active = false;
                                             }
                                         } else {
@@ -4709,7 +5411,6 @@ fn render_run_tab_bar(
                                         }
                                         state.selected_id = Some(run.service_id.clone());
                                         state.ports_tab_active = false;
-                                        state.history_tab_active = false;
                                         state.ram_tab_active = false;
                                     }
                                     if !close_clicked && resp.middle_clicked() && !run.pinned {
@@ -4911,29 +5612,6 @@ fn render_run_tab_bar(
                                         state.ports_tab_active = false;
                                     } else if clicked {
                                         state.ports_tab_active = true;
-                                        state.history_tab_active = false;
-                                        state.ram_tab_active = false;
-                                    }
-                                }
-
-                                // Session History tab (opened from activity bar / Ctrl+3)
-                                if state.history_tab_open {
-                                    let (clicked, closed) = render_special_tab(
-                                        ui,
-                                        "history-tab-close",
-                                        "History",
-                                        Icon::History,
-                                        state.history_tab_active && !state.ports_tab_active,
-                                        tab_bar_h,
-                                        p,
-                                        scroll_active,
-                                    );
-                                    if closed {
-                                        state.history_tab_open = false;
-                                        state.history_tab_active = false;
-                                    } else if clicked {
-                                        state.history_tab_active = true;
-                                        state.ports_tab_active = false;
                                         state.ram_tab_active = false;
                                     }
                                 }
@@ -4945,9 +5623,7 @@ fn render_run_tab_bar(
                                         "ram-tab-close",
                                         "RAM Usage",
                                         Icon::Cpu,
-                                        state.ram_tab_active
-                                            && !state.ports_tab_active
-                                            && !state.history_tab_active,
+                                        state.ram_tab_active && !state.ports_tab_active,
                                         tab_bar_h,
                                         p,
                                         scroll_active,
@@ -4958,7 +5634,6 @@ fn render_run_tab_bar(
                                     } else if clicked {
                                         state.ram_tab_active = true;
                                         state.ports_tab_active = false;
-                                        state.history_tab_active = false;
                                     }
                                 }
                             });
@@ -5028,7 +5703,6 @@ fn render_run_tab_bar(
                                     state.active_run_id = Some(run.run_id);
                                     state.selected_id = Some(run.service_id.clone());
                                     state.ports_tab_active = false;
-                                    state.history_tab_active = false;
                                     state.ram_tab_active = false;
                                     ui.close();
                                 }
@@ -6997,5 +7671,66 @@ mod tests {
         state.view.dir_case_insensitive = false;
         assert!(state.is_dim_group_pinned(ServiceGroupBy::Directory, "BCD_v8\\Docker"));
         assert!(!state.is_dim_group_pinned(ServiceGroupBy::Directory, "bcd_v8\\docker"));
+    }
+
+    #[test]
+    fn collect_all_group_path_keys_includes_hierarchical_parents_and_children() {
+        let mut state = ServicesUiState::default();
+        state.view.set_levels(vec![ServiceGroupBy::Group]);
+        state.view.pin_favorites = false;
+
+        let mut s1 = DevServiceConfig::default();
+        s1.id = "s1".into();
+        s1.name = "svc1".into();
+        s1.group = "AI / AIHELPER".into();
+
+        let mut s2 = DevServiceConfig::default();
+        s2.id = "s2".into();
+        s2.name = "svc2".into();
+        s2.group = "AI / Backend".into();
+
+        let manager = ServiceManager::new();
+        let snapshot = PortSnapshot::default();
+        let keys = collect_all_group_path_keys(&[s1, s2], &manager, &snapshot, &state);
+
+        assert!(keys.contains(&"AI".to_string()), "missing parent key: {keys:?}");
+        assert!(
+            keys.contains(&"AI\u{1f}AIHELPER".to_string()),
+            "missing child key: {keys:?}"
+        );
+        assert!(
+            keys.contains(&"AI\u{1f}Backend".to_string()),
+            "missing child key: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn search_groups_only_filters_by_active_group_keys() {
+        let mut state = ServicesUiState::default();
+        state.view.set_levels(vec![ServiceGroupBy::Group]);
+        let manager = ServiceManager::new();
+        let snapshot = PortSnapshot::default();
+
+        let mut in_night_group = DevServiceConfig::default();
+        in_night_group.id = "s1".into();
+        in_night_group.name = "build.bat".into();
+        in_night_group.command = "build.bat".into();
+        in_night_group.group = "AI / NightPorts".into();
+
+        let mut named_night_other_group = DevServiceConfig::default();
+        named_night_other_group.id = "s2".into();
+        named_night_other_group.name = "night-worker.bat".into();
+        named_night_other_group.command = "night-worker.bat".into();
+        named_night_other_group.group = "Other".into();
+
+        // Default ("Search all"): both match.
+        state.view.search_groups_only = false;
+        assert!(matches_service(&in_night_group, &manager, &snapshot, &state, "night"));
+        assert!(matches_service(&named_night_other_group, &manager, &snapshot, &state, "night"));
+
+        // "Only search in groups": only the service whose group contains "night" matches.
+        state.view.search_groups_only = true;
+        assert!(matches_service(&in_night_group, &manager, &snapshot, &state, "night"));
+        assert!(!matches_service(&named_night_other_group, &manager, &snapshot, &state, "night"));
     }
 }

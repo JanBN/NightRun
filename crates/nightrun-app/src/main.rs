@@ -4,7 +4,6 @@ mod command_palette;
 mod auto_hud;
 mod dialogs;
 mod fonts;
-mod history_view;
 mod hotkey;
 mod import_dialog;
 mod inspector;
@@ -35,8 +34,7 @@ use eframe::egui;
 use nightrun_core::config;
 use nightrun_core::filter;
 use nightrun_core::model::{
-    DevServiceConfig, FilterState, PortChangeEvent, PortKey, PortSnapshot, ProcessSample,
-    RefreshInterval,
+    DevServiceConfig, FilterState, PortKey, PortSnapshot, ProcessSample, RefreshInterval,
 };
 use nightrun_core::scanner::PortScanner;
 use nightrun_core::services::ServiceManager;
@@ -54,20 +52,19 @@ use crate::theme_picker::ThemePicker;
 use crate::theme_store::ThemeBrowserState;
 
 const SAMPLE_HISTORY_LIMIT: usize = 60;
-const PORT_HISTORY_LIMIT: usize = 500;
 const NEW_PORT_HIGHLIGHT_MS: i64 = 5000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveView {
     Ports,
     Services,
-    History,
     Ram,
 }
 
 enum ScanCmd {
     ScanNow,
     SetInterval(RefreshInterval),
+    SetActive(bool),
     Shutdown,
 }
 
@@ -92,9 +89,6 @@ pub struct NightRunApp {
     pub focus_search: bool,
     pub selected_key: Option<PortKey>,
     pub proc_history: HashMap<u32, VecDeque<ProcessSample>>,
-    pub port_history: Vec<PortChangeEvent>,
-    pub history_filter: String,
-    pub history_dev_only: bool,
     pub ram_ui: RamUiState,
     pub hotkey_mgr: GlobalHotkeyManager,
     pub saved_full_window_size: Option<[f32; 2]>,
@@ -108,6 +102,7 @@ pub struct NightRunApp {
     pub toasts: Vec<(Instant, bool, String)>,
     pub brand_icon: Option<egui::TextureHandle>,
     pub last_geom_save: Instant,
+    pub ports_timer_active: bool,
     scan_tx: Sender<ScanCmd>,
     scan_rx: Arc<Mutex<Receiver<PortSnapshot>>>,
 }
@@ -132,15 +127,20 @@ impl NightRunApp {
         thread::spawn(move || {
             let mut scanner = PortScanner::new();
             let mut interval = initial_interval;
+            let mut active = false;
             // Perform initial scan immediately.
             let _ = snap_tx.send(scanner.scan());
             bg_ctx.request_repaint();
 
             loop {
-                let wait = interval
-                    .millis()
-                    .map(Duration::from_millis)
-                    .unwrap_or(Duration::from_secs(3600));
+                let wait = if active {
+                    interval
+                        .millis()
+                        .map(Duration::from_millis)
+                        .unwrap_or(Duration::from_secs(3600))
+                } else {
+                    Duration::from_secs(3600)
+                };
                 match cmd_rx.recv_timeout(wait) {
                     Ok(ScanCmd::ScanNow) => {
                         let _ = snap_tx.send(scanner.scan());
@@ -149,9 +149,17 @@ impl NightRunApp {
                     Ok(ScanCmd::SetInterval(next)) => {
                         interval = next;
                     }
+                    Ok(ScanCmd::SetActive(next_active)) => {
+                        let became_active = !active && next_active;
+                        active = next_active;
+                        if became_active && interval != RefreshInterval::Paused {
+                            let _ = snap_tx.send(scanner.scan());
+                            bg_ctx.request_repaint();
+                        }
+                    }
                     Ok(ScanCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if interval != RefreshInterval::Paused {
+                        if active && interval != RefreshInterval::Paused {
                             let _ = snap_tx.send(scanner.scan());
                             bg_ctx.request_repaint();
                         }
@@ -200,9 +208,6 @@ impl NightRunApp {
             focus_search: false,
             selected_key: None,
             proc_history: HashMap::new(),
-            port_history: Vec::new(),
-            history_filter: String::new(),
-            history_dev_only: false,
             ram_ui: RamUiState::default(),
             hotkey_mgr,
             saved_full_window_size,
@@ -216,6 +221,7 @@ impl NightRunApp {
             toasts: Vec::new(),
             brand_icon: load_brand_texture(ctx),
             last_geom_save: Instant::now(),
+            ports_timer_active: false,
             scan_tx: cmd_tx,
             scan_rx,
         }
@@ -239,14 +245,7 @@ impl NightRunApp {
             } else {
                 None
             };
-            let events = filter::diff_snapshots(prev, &mut next, now_ms, NEW_PORT_HIGHLIGHT_MS);
-            if !events.is_empty() {
-                self.port_history.extend(events);
-                let extra = self.port_history.len().saturating_sub(PORT_HISTORY_LIMIT);
-                if extra > 0 {
-                    self.port_history.drain(..extra);
-                }
-            }
+            filter::mark_new_ports(prev, &mut next, now_ms, NEW_PORT_HIGHLIGHT_MS);
 
             // Record CPU / RAM sparkline history for every process owning a socket or currently selected.
             let mut tracked = std::collections::HashSet::new();
@@ -348,6 +347,13 @@ impl NightRunApp {
 
     pub fn trigger_scan(&self) {
         let _ = self.scan_tx.send(ScanCmd::ScanNow);
+    }
+
+    pub fn set_ports_timer_active(&mut self, active: bool) {
+        if self.ports_timer_active != active {
+            self.ports_timer_active = active;
+            let _ = self.scan_tx.send(ScanCmd::SetActive(active));
+        }
     }
 
     pub fn set_refresh_interval(&mut self, interval: RefreshInterval) {

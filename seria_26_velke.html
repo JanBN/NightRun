@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Night Suite — 16 Variantov Série #26 s Veľkou Ikonou</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --panel: #111827;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(9, 13, 22, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+    }
+    .header-inner {
+      max-width: 1480px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 0.74rem;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .btn-group {
+      display: inline-flex;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .btn-group button {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      padding: 7px 11px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    .btn-group button.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .size-control {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 12px;
+    }
+    main {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+    .series-list {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .series-row {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 20px;
+    }
+    .series-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .series-title {
+      font-size: 0.98rem;
+      font-weight: 700;
+    }
+    .series-desc {
+      font-size: 0.78rem;
+      color: var(--muted);
+      width: 100%;
+    }
+    .apps-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 820px) {
+      .apps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .app-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .app-card.bg-dark { background: #0b101b; }
+    .app-card.bg-light { background: #f8fafc; color: #0f172a; border-color: #cbd5e1; }
+    .app-card.bg-checker {
+      background-color: #141a29;
+      background-image:
+        linear-gradient(45deg, #1d253a 25%, transparent 25%),
+        linear-gradient(-45deg, #1d253a 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #1d253a 75%),
+        linear-gradient(-45deg, transparent 75%, #1d253a 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    }
+    .icon-wrap {
+      min-height: 92px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+    }
+    .mini-compare {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      font-size: 0.65rem;
+      color: var(--muted);
+    }
+    .app-name {
+      font-size: 0.85rem;
+      font-weight: 700;
+    }
+    .actions {
+      display: flex;
+      gap: 6px;
+    }
+    .actions button {
+      background: rgba(99, 102, 241, 0.14);
+      color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.28);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+    .app-card.bg-light .actions button {
+      background: #e2e8f0;
+      color: #334155;
+      border-color: #cbd5e1;
+    }
+    .actions button:hover {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: #10b981;
+      color: #052e16;
+      font-weight: 600;
+      padding: 10px 16px;
+      border-radius: 10px;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(10px);
+      transition: 0.2s;
+      z-index: 100;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <h1>
+        Séria #26 — 16 Variantov s Veľkou Ikonou
+        <span class="badge">Max čitateľnosť aj pri 16px (Total Commander)</span>
+      </h1>
+      <div class="controls">
+        <div class="btn-group" id="sizePresets">
+          <button data-size="16">16px</button>
+          <button data-size="20">20px</button>
+          <button data-size="24">24px</button>
+          <button data-size="32">32px</button>
+          <button data-size="48">48px</button>
+          <button data-size="84" class="active">84px</button>
+        </div>
+        <div class="size-control">
+          <span>Veľkosť:</span>
+          <input type="range" id="sizeRange" min="16" max="140" value="84" />
+          <span id="sizeVal">84px</span>
+        </div>
+        <div class="btn-group" id="bgSwitch">
+          <button data-bg="bg-dark" class="active">Tmavé</button>
+          <button data-bg="bg-checker">Šachovnica</button>
+          <button data-bg="bg-light">Svetlé</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="series-list" id="seriesList"></div>
+  </main>
+
+  <div class="toast" id="toast">SVG skopírované!</div>
+
+  <script>
+    const APPS = [
+      { key: "git",   name: "NightGit",   c1: "#c2410c", c2: "#f97316", c3: "#fb923c", c4: "#fdba74" },
+      { key: "db",    name: "NightDB",    c1: "#0369a1", c2: "#0ea5e9", c3: "#38bdf8", c4: "#7dd3fc" },
+      { key: "run",   name: "NightRun",   c1: "#047857", c2: "#10b981", c3: "#34d399", c4: "#6ee7b7" },
+      { key: "ports", name: "NightPorts", c1: "#5b21b6", c2: "#7c3aed", c3: "#a78bfa", c4: "#c4b5fd" }
+    ];
+
+    // Extra-large, bold glyphs designed for 16px-32px legibility
+    function bigGlyph(key, cx = 32, cy = 32, scale = 1.0, color = "#ffffff", accent = null) {
+      const acc = accent || color;
+      const t = `translate(${cx},${cy}) scale(${scale})`;
+      if (key === "git") {
+        return `<g transform="${t}">
+          <path d="M-7 -11v22M-7 3c0-7 14-5 14-10" fill="none" stroke="${color}" stroke-width="4.2" stroke-linecap="round"/>
+          <circle cx="-7" cy="-11" r="4.5" fill="${acc}"/>
+          <circle cx="-7" cy="11" r="4.5" fill="${color}"/>
+          <circle cx="7" cy="-7" r="4.5" fill="${acc}"/>
+        </g>`;
+      }
+      if (key === "db") {
+        return `<g transform="${t}">
+          <rect x="-12" y="-12" width="24" height="6.2" rx="3.1" fill="${acc}"/>
+          <rect x="-12" y="-3.1" width="24" height="6.2" rx="3.1" fill="${color}"/>
+          <rect x="-12" y="5.8" width="24" height="6.2" rx="3.1" fill="${color}"/>
+        </g>`;
+      }
+      if (key === "run") {
+        return `<g transform="${t}">
+          <polygon points="-8,-12 13,0 -8,12" fill="${color}"/>
+        </g>`;
+      }
+      return `<g transform="${t}">
+        <path d="M-9 -7h18l-9 15z" fill="none" stroke="${color}" stroke-width="3.6" stroke-linejoin="round"/>
+        <circle cx="-9" cy="-7" r="4.2" fill="${acc}"/>
+        <circle cx="9" cy="-7" r="4.2" fill="${acc}"/>
+        <circle cx="0" cy="8" r="4.2" fill="${color}"/>
+      </g>`;
+    }
+
+    const VARIANTS = [
+      {
+        title: "01. Tight Orbit + Big Core (Zväčšené jadro r=21)",
+        desc: "Medzera medzi kruhom a orbitom zmenšená na minimum — vnútorná ikona je o +60% väčšia.",
+        render: (a) => `<path d="M55 16a27 27 0 1 0 1 30" fill="none" stroke="${a.c4}" stroke-width="3" stroke-linecap="round"/><circle cx="55" cy="16" r="3.5" fill="${a.c4}"/><circle cx="32" cy="32" r="21" fill="${a.c2}"/>${bigGlyph(a.key, 32, 32, 1.12, "#ffffff")}`
+      },
+      {
+        title: "02. Giant Core r=23 + Rim Arc",
+        desc: "Maximálny plný kruh (r=23) s tenkým orbitálnym oblúkom tesne na okraji.",
+        render: (a) => `<path d="M54 14a28 28 0 1 0 2 34" fill="none" stroke="${a.c3}" stroke-width="2.4" stroke-linecap="round"/><circle cx="55" cy="15" r="3" fill="${a.c4}"/><circle cx="32" cy="32" r="23" fill="${a.c2}"/>${bigGlyph(a.key, 32, 32, 1.25, "#ffffff")}`
+      },
+      {
+        title: "03. Overflowing Giant Glyph (Presah cez kruh)",
+        desc: "Kruh vzadu (r=18) a obrovský hlavný znak vpredu (scale 1.45), ktorý mierne presahuje okraj.",
+        render: (a) => `<path d="M53 16a26 26 0 1 0 1 30" fill="none" stroke="${a.c4}" stroke-width="3" stroke-linecap="round"/><circle cx="53" cy="16" r="3.5" fill="${a.c4}"/><circle cx="32" cy="32" r="18" fill="${a.c1}" opacity="0.85"/>${bigGlyph(a.key, 32, 32, 1.4, "#ffffff")}`
+      },
+      {
+        title: "04. Direct Giant Glyph + Orbit (Bez vnútorného kruhu)",
+        desc: "Odstránený vnútorný kruh — samotný symbol aplikácie má maximálnu možnú veľkosť vnútri #26 orbitu.",
+        render: (a) => `<path d="M54 16a26 26 0 1 0 1 30" fill="none" stroke="${a.c3}" stroke-width="3.8" stroke-linecap="round"/><circle cx="54" cy="16" r="4" fill="${a.c4}"/>${bigGlyph(a.key, 32, 32, 1.5, a.c3, a.c4)}`
+      },
+      {
+        title: "05. Corner Orbit + Max Core (Oblúk len v rohu)",
+        desc: "Orbitálny oblúk s bodkou je len v pravom hornom rohu, takže hlavný kruh môže mať plnú veľkosť.",
+        render: (a) => `<circle cx="29" cy="34" r="23" fill="${a.c2}"/><path d="M32 6a27 27 0 0 1 25 22" fill="none" stroke="${a.c4}" stroke-width="4" stroke-linecap="round"/><circle cx="57" cy="28" r="4.2" fill="${a.c4}"/>${bigGlyph(a.key, 29, 34, 1.25, "#ffffff")}`
+      },
+      {
+        title: "06. Dark Slate Core + Giant Neon Glyph",
+        desc: "Tmavý bridlicový kruh (#334155) + obrovský neónový symbol — extrémny kontrast pri 16px.",
+        render: (a) => `<path d="M55 16a27 27 0 1 0 1 30" fill="none" stroke="${a.c3}" stroke-width="3" stroke-linecap="round"/><circle cx="55" cy="16" r="3.5" fill="${a.c3}"/><circle cx="32" cy="32" r="21.5" fill="#334155"/>${bigGlyph(a.key, 32, 32, 1.22, a.c3, a.c4)}`
+      },
+      {
+        title: "07. Inverted Contrast (Svetlý kruh + Tmavý znak)",
+        desc: "Žiarivý farebný kruh + veľmi hrubý tmavý symbol vnútri — najlepšia viditeľnosť v Total Commanderi.",
+        render: (a) => `<path d="M55 16a27 27 0 1 0 1 30" fill="none" stroke="${a.c4}" stroke-width="3" stroke-linecap="round"/><circle cx="55" cy="16" r="3.5" fill="${a.c4}"/><circle cx="32" cy="32" r="21.5" fill="${a.c3}"/>${bigGlyph(a.key, 32, 32, 1.22, "#0f172a")}`
+      },
+      {
+        title: "08. Split Duotone Core + Tight Orbit",
+        desc: "Dvojfarebný kruh (horná polovica svetlejšia) + veľký ostrý znak + tenký orbit.",
+        render: (a) => `<path d="M55 16a27 27 0 1 0 1 30" fill="none" stroke="${a.c4}" stroke-width="2.8" stroke-linecap="round"/><circle cx="55" cy="16" r="3.5" fill="${a.c4}"/><path d="M10 32a22 22 0 0 1 44 0z" fill="${a.c3}"/><path d="M10 32a22 22 0 0 0 44 0z" fill="${a.c1}"/>${bigGlyph(a.key, 32, 32, 1.2, "#ffffff")}`
+      },
+      {
+        title: "09. Soft Squircle Core + Orbit",
+        desc: "Namiesto kruhu je vnútri zaoblený štvorec (squircle), ktorý dáva o 20% viac miesta pre veľký symbol.",
+        render: (a) => `<path d="M56 17a27 27 0 1 0 0 30" fill="none" stroke="${a.c4}" stroke-width="3" stroke-linecap="round"/><circle cx="56" cy="17" r="3.5" fill="${a.c4}"/><rect x="11" y="11" width="42" height="42" rx="13" fill="${a.c2}"/>${bigGlyph(a.key, 32, 32, 1.28, "#ffffff")}`
+      },
+      {
+        title: "10. Orbit Hugs Giant Glyph (Bez výplne kruhu)",
+        desc: "Len krátky elegantný oblúk okolo obrovského duotone symbolu — žiadne zmenšovanie.",
+        render: (a) => `<path d="M12 18a26 26 0 0 1 40 0M52 46a26 26 0 0 1-40 0" fill="none" stroke="${a.c1}" stroke-width="3.5" stroke-linecap="round"/><circle cx="52" cy="18" r="4" fill="${a.c4}"/>${bigGlyph(a.key, 32, 32, 1.55, a.c3, a.c4)}`
+      },
+      {
+        title: "11. Bold Half-Ring + Giant Core",
+        desc: "Silný polkruhový oblúk na ľavej strane a veľký kruh so symbolom posunutý mierne doprava.",
+        render: (a) => `<path d="M28 6a26 26 0 0 0 0 52" fill="none" stroke="${a.c4}" stroke-width="4.5" stroke-linecap="round"/><circle cx="36" cy="32" r="22" fill="${a.c2}"/>${bigGlyph(a.key, 36, 32, 1.22, "#ffffff")}`
+      },
+      {
+        title: "12. Offset Shadow Core + Orbit",
+        desc: "Kombinácia #13 (tieňová vrstva) a #26 (orbit + plný kruh) s veľkým znakom.",
+        render: (a) => `<circle cx="26" cy="28" r="19" fill="${a.c1}" opacity="0.45"/><path d="M55 18a25 25 0 0 1-18 39" fill="none" stroke="${a.c4}" stroke-width="3.5" stroke-linecap="round"/><circle cx="55" cy="18" r="3.8" fill="${a.c4}"/><circle cx="34" cy="34" r="21" fill="${a.c2}"/>${bigGlyph(a.key, 34, 34, 1.2, "#ffffff")}`
+      },
+      {
+        title: "13. Orbit Touching Rim (Priamy dotyk)",
+        desc: "Orbitálny oblúk s bodkou sa priamo dotýka okraja veľkého kruhu (nulová medzera).",
+        render: (a) => `<circle cx="32" cy="32" r="22" fill="${a.c2}"/><path d="M52 16a25 25 0 1 0 2 30" fill="none" stroke="${a.c4}" stroke-width="3.5" stroke-linecap="round"/><circle cx="52" cy="16" r="4.2" fill="#ffffff"/>${bigGlyph(a.key, 32, 32, 1.25, "#ffffff")}`
+      },
+      {
+        title: "14. Thick Ring Frame + Huge Center",
+        desc: "Plný kruh (r=23) má kontrastný farebný prstenec priamo v sebe a obrovský biely symbol.",
+        render: (a) => `<circle cx="32" cy="32" r="24" fill="${a.c1}"/><circle cx="32" cy="32" r="19.5" fill="${a.c2}"/><circle cx="51" cy="14" r="4.5" fill="${a.c4}"/>${bigGlyph(a.key, 32, 32, 1.22, "#ffffff")}`
+      },
+      {
+        title: "15. Tilted Elliptical Orbit + Max Core",
+        desc: "Veľký kruh r=21 + tenká šikmá elipsa pred ním (planétový štýl s obrovským znakom).",
+        render: (a) => `<circle cx="32" cy="32" r="21" fill="${a.c2}"/><ellipse cx="32" cy="32" rx="28" ry="10" transform="rotate(-24 32 32)" fill="none" stroke="${a.c4}" stroke-width="2.6"/><circle cx="54" cy="18" r="3.5" fill="#ffffff"/>${bigGlyph(a.key, 32, 32, 1.2, "#ffffff")}`
+      },
+      {
+        title: "16. Ultra-Clean 16px Optimized",
+        desc: "Špeciálne zjednodušené proporcie pre malé rozlíšenia: hrubý symbol (scale 1.35) + jemný orbit.",
+        render: (a) => `<path d="M53 13a27 27 0 1 0 4 33" fill="none" stroke="${a.c4}" stroke-width="3.2" stroke-linecap="round"/><circle cx="53" cy="13" r="4" fill="${a.c4}"/><circle cx="31" cy="33" r="22" fill="${a.c2}"/>${bigGlyph(a.key, 31, 33, 1.3, "#ffffff")}`
+      }
+    ];
+
+    const seriesList = document.getElementById("seriesList");
+    const sizeRange = document.getElementById("sizeRange");
+    const sizeVal = document.getElementById("sizeVal");
+    const toast = document.getElementById("toast");
+
+    let currentBg = "bg-dark";
+    let currentSize = 84;
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.add("show");
+      setTimeout(() => toast.classList.remove("show"), 1800);
+    }
+
+    function setIconSize(sz) {
+      currentSize = Number(sz);
+      sizeRange.value = currentSize;
+      sizeVal.textContent = `${currentSize}px`;
+      document.querySelectorAll(".main-svg").forEach(svg => {
+        svg.setAttribute("width", currentSize);
+        svg.setAttribute("height", currentSize);
+      });
+      document.querySelectorAll("#sizePresets button").forEach(b => {
+        b.classList.toggle("active", Number(b.dataset.size) === currentSize);
+      });
+    }
+
+    function render() {
+      seriesList.innerHTML = "";
+      VARIANTS.forEach(v => {
+        const row = document.createElement("div");
+        row.className = "series-row";
+        row.innerHTML = `
+          <div class="series-header">
+            <div class="series-title">${v.title}</div>
+            <div class="series-desc">${v.desc}</div>
+          </div>
+          <div class="apps-grid"></div>
+        `;
+        const grid = row.querySelector(".apps-grid");
+
+        APPS.forEach(app => {
+          const inner = v.render(app);
+          const mainSvg = `<svg class="main-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="${currentSize}" height="${currentSize}">${inner}</svg>`;
+          const tc16Svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="16" height="16">${inner}</svg>`;
+          const exportSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">${inner}</svg>`;
+
+          const card = document.createElement("div");
+          card.className = `app-card ${currentBg}`;
+          card.innerHTML = `
+            <div class="icon-wrap">
+              ${mainSvg}
+              <div class="mini-compare">${tc16Svg}<span>16px</span></div>
+            </div>
+            <div class="app-name">${app.name}</div>
+            <div class="actions">
+              <button class="copy-btn">Kopírovať SVG</button>
+              <button class="dl-btn">Stiahnuť</button>
+            </div>
+          `;
+
+          card.querySelector(".copy-btn").addEventListener("click", () => {
+            navigator.clipboard.writeText(exportSvg);
+            showToast(`${app.name} (${v.title.slice(0, 2)}) skopírované!`);
+          });
+
+          card.querySelector(".dl-btn").addEventListener("click", () => {
+            const blob = new Blob([exportSvg], { type: "image/svg+xml" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `${app.name.toLowerCase()}-s26-v${v.title.slice(0, 2)}.svg`;
+            a.click();
+            URL.revokeObjectURL(url);
+          });
+
+          grid.appendChild(card);
+        });
+
+        seriesList.appendChild(row);
+      });
+    }
+
+    document.querySelectorAll("#bgSwitch button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#bgSwitch button").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentBg = btn.dataset.bg;
+        document.querySelectorAll(".app-card").forEach(c => {
+          c.classList.remove("bg-dark", "bg-checker", "bg-light");
+          c.classList.add(currentBg);
+        });
+      });
+    });
+
+    document.querySelectorAll("#sizePresets button").forEach(btn => {
+      btn.addEventListener("click", () => setIconSize(btn.dataset.size));
+    });
+
+    sizeRange.addEventListener("input", () => setIconSize(sizeRange.value));
+    render();
+  </script>
+</body>
+</html>

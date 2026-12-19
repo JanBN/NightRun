@@ -308,35 +308,6 @@ impl PortSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PortChangeKind {
-    Opened,
-    Closed,
-}
-
-impl PortChangeKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            PortChangeKind::Opened => "OPENED",
-            PortChangeKind::Closed => "CLOSED",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PortChangeEvent {
-    pub timestamp: DateTime<Local>,
-    pub kind: PortChangeKind,
-    pub protocol: Protocol,
-    pub ip_version: IpVersion,
-    pub port: u16,
-    pub local_addr: String,
-    pub pid: u32,
-    pub process_name: String,
-    pub cmdline: String,
-    pub is_dev: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortColumn {
     #[default]
@@ -825,6 +796,7 @@ pub struct ServiceViewConfig {
     pub errors_only: bool,
     pub runner_filter: Option<ServiceRunner>,
     pub search: String,
+    pub search_groups_only: bool,
     pub collapsed_groups: HashSet<String>,
     pub group_order: Vec<String>,
     pub group_meta: HashMap<String, ServiceGroupMeta>,
@@ -852,6 +824,7 @@ impl Default for ServiceViewConfig {
             errors_only: false,
             runner_filter: None,
             search: String::new(),
+            search_groups_only: false,
             collapsed_groups: HashSet::new(),
             group_order: Vec::new(),
             group_meta: HashMap::new(),
@@ -1097,4 +1070,88 @@ pub fn new_id(prefix: &str) -> String {
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}_{nanos:x}_{seq}")
+}
+
+/// Canonical separator for nested group paths (e.g. `"AI / Backend"`).
+pub const GROUP_PATH_SEP: &str = " / ";
+
+/// Split a group path into trimmed, non-empty segments on `'/'`.
+pub fn group_segments(raw: &str) -> Vec<&str> {
+    raw.split('/')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Canonicalize a group path using `" / "` between segments.
+/// Returns `""` when no non-empty segments exist.
+pub fn normalize_group_path(raw: &str) -> String {
+    let segs = group_segments(raw);
+    if segs.is_empty() {
+        String::new()
+    } else {
+        segs.join(GROUP_PATH_SEP)
+    }
+}
+
+/// Return the last segment of a group path (or `""` if empty).
+pub fn group_leaf_name(raw: &str) -> &str {
+    group_segments(raw).last().copied().unwrap_or("")
+}
+
+/// True when `candidate` equals `parent` or is a nested descendant of `parent`.
+pub fn is_group_or_descendant(candidate: &str, parent: &str) -> bool {
+    let cand_segs = group_segments(candidate);
+    let par_segs = group_segments(parent);
+    !par_segs.is_empty()
+        && cand_segs.len() >= par_segs.len()
+        && cand_segs[..par_segs.len()] == par_segs[..]
+}
+
+/// If `group` equals `old_prefix` or is a descendant of `old_prefix`, return the updated
+/// canonical path with `old_prefix` replaced by `new_prefix`.
+pub fn replace_group_prefix(group: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
+    let grp_segs = group_segments(group);
+    let old_segs = group_segments(old_prefix);
+    if old_segs.is_empty()
+        || grp_segs.len() < old_segs.len()
+        || grp_segs[..old_segs.len()] != old_segs[..]
+    {
+        return None;
+    }
+    let mut out: Vec<&str> = group_segments(new_prefix);
+    out.extend_from_slice(&grp_segs[old_segs.len()..]);
+    Some(out.join(GROUP_PATH_SEP))
+}
+
+#[cfg(test)]
+mod group_path_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_segments_work() {
+        assert_eq!(normalize_group_path("  AI / Backend / API "), "AI / Backend / API");
+        assert_eq!(normalize_group_path("AI/Backend//API/"), "AI / Backend / API");
+        assert_eq!(normalize_group_path("   /  "), "");
+        assert_eq!(group_leaf_name("AI / Backend / API"), "API");
+    }
+
+    #[test]
+    fn descendant_and_prefix_replace_work() {
+        assert!(is_group_or_descendant("AI", "AI"));
+        assert!(is_group_or_descendant("AI / Backend", "AI"));
+        assert!(is_group_or_descendant("AI / Backend / API", "AI / Backend"));
+        assert!(!is_group_or_descendant("AI2", "AI"));
+        assert!(!is_group_or_descendant("AI", "AI / Backend"));
+
+        assert_eq!(
+            replace_group_prefix("AI", "AI", "Work").as_deref(),
+            Some("Work")
+        );
+        assert_eq!(
+            replace_group_prefix("AI / Backend / API", "AI", "Work / Cloud").as_deref(),
+            Some("Work / Cloud / Backend / API")
+        );
+        assert_eq!(replace_group_prefix("Other / App", "AI", "Work"), None);
+    }
 }

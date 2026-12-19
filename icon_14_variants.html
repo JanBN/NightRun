@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NightRun — 20 Variantov Ikony #14 (Turbo Play Wing)</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --panel: #121826;
+      --border: #1f293d;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --accent: #6366f1;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 15, 25, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+    }
+    .header-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 0.75rem;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(34, 211, 238, 0.14);
+      color: #67e8f9;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .btn-group {
+      display: inline-flex;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .btn-group button {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      padding: 7px 12px;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .btn-group button.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .size-control {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 12px;
+    }
+    main {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 28px 24px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 18px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 16px 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      transition: transform 0.15s, border-color 0.15s;
+    }
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(99, 102, 241, 0.6);
+    }
+    .card.bg-dark { background: #0f1422; }
+    .card.bg-light { background: #f8fafc; color: #0f172a; border-color: #cbd5e1; }
+    .card.bg-checker {
+      background-color: #161c2c;
+      background-image:
+        linear-gradient(45deg, #1e263b 25%, transparent 25%),
+        linear-gradient(-45deg, #1e263b 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #1e263b 75%),
+        linear-gradient(-45deg, transparent 75%, #1e263b 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    }
+    .icon-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 140px;
+      width: 100%;
+    }
+    .meta {
+      text-align: center;
+      width: 100%;
+    }
+    .meta-num {
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .meta-name {
+      font-size: 0.92rem;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .meta-desc {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .card.bg-light .meta-num,
+    .card.bg-light .meta-desc { color: #64748b; }
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+    .actions button {
+      background: rgba(99, 102, 241, 0.14);
+      color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.3);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .card.bg-light .actions button {
+      background: #e2e8f0;
+      color: #334155;
+      border-color: #cbd5e1;
+    }
+    .actions button:hover {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: #10b981;
+      color: #052e16;
+      font-weight: 600;
+      padding: 10px 16px;
+      border-radius: 10px;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(10px);
+      transition: 0.2s;
+      z-index: 100;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <h1>
+        Ikona #14 (Turbo Play Wing) — 20 Väčších Variantov
+        <span class="badge">Bez pozadia • 120px+ náhľad</span>
+      </h1>
+      <div class="controls">
+        <div class="btn-group" id="bgSwitch">
+          <button data-bg="bg-dark" class="active">Tmavé</button>
+          <button data-bg="bg-checker">Šachovnica</button>
+          <button data-bg="bg-light">Svetlé</button>
+        </div>
+        <div class="size-control">
+          <span>Veľkosť:</span>
+          <input type="range" id="sizeRange" min="64" max="200" value="124" />
+          <span id="sizeVal">124px</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid" id="grid"></div>
+  </main>
+
+  <div class="toast" id="toast">SVG skopírované!</div>
+
+  <script>
+    const VARIANTS = [
+      {
+        name: "01. Emerald & Mint (Zväčšená)",
+        desc: "Väčšie proporcie • Svieža zelená pre Run",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#059669"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#34d399"/>`
+      },
+      {
+        name: "02. Ember & Gold",
+        desc: "Teplá oranžovo-zlatá • Energický štart",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#ea580c"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#fbbf24"/>`
+      },
+      {
+        name: "03. Crimson & Rose",
+        desc: "Výrazná červeno-ružová • Turbo akcia",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#e11d48"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#fb7185"/>`
+      },
+      {
+        name: "04. Electric Blue & Sky",
+        desc: "Čistá modrá • Profesionálny systémový štýl",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#2563eb"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#38bdf8"/>`
+      },
+      {
+        name: "05. Cyber Magenta & Cyan",
+        desc: "Vysoký kontrast • Moderný devtool",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#d946ef"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#22d3ee"/>`
+      },
+      {
+        name: "06. Lime & Teal",
+        desc: "Terminálová limetková + tyrkysová",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#0d9488"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#a3e635"/>`
+      },
+      {
+        name: "07. Titanium & Amber",
+        desc: "Tmavosivá oceľ + zlatý akcent",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#475569"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#f59e0b"/>`
+      },
+      {
+        name: "08. Royal Violet & Coral",
+        desc: "Fialová + koralová • Prémiový kontrast",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#7c3aed"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#fb923c"/>`
+      },
+      {
+        name: "09. Triple Cascade (3 krídla)",
+        desc: "Tri vrstvy postupne zosvetlené",
+        svg: `<path d="M4 12h12l26 20-26 20H4l14-20L4 12z" fill="#2563eb" opacity="0.55"/><path d="M18 12h12l26 20-26 20H18l14-20-14-20z" fill="#38bdf8" opacity="0.8"/><path d="M32 12h10l20 20-20 20H32l12-20-12-20z" fill="#34d399"/>`
+      },
+      {
+        name: "10. Overlapping Glass",
+        desc: "Priesvitné prekrytie • Hĺbkový flat efekt",
+        svg: `<path d="M5 10h18l32 22-32 22H5l17-22L5 10z" fill="#0ea5e9" opacity="0.65"/><path d="M22 10h15l23 22-23 22H22l15-22-15-22z" fill="#10b981" opacity="0.85"/>`
+      },
+      {
+        name: "11. Bold + Sleek Wing",
+        desc: "Masívne prvé krídlo + tenké ostré druhé",
+        svg: `<path d="M5 9h22l30 23-30 23H5l18-23L5 9z" fill="#10b981"/><path d="M32 9h8l20 23-20 23h-8l13-23-13-23z" fill="#fbbf24"/>`
+      },
+      {
+        name: "12. Rounded Smooth Wings",
+        desc: "Zaoblené rohy • Jemný moderný UI štýl",
+        svg: `<path d="M7 11h14c1.5 0 2.8.7 3.6 1.8l27 17.5a2 2 0 0 1 0 3.4l-27 17.5A4.5 4.5 0 0 1 21 53H7a2 2 0 0 1-1.6-3.2L19 32 5.4 14.2A2 2 0 0 1 7 11z" fill="#f97316"/><path d="M26 11h10c1.3 0 2.5.6 3.3 1.6l20 17.7a2.2 2.2 0 0 1 0 3.4l-20 17.7A4.2 4.2 0 0 1 36 53H26a2 2 0 0 1-1.7-3.1L36 32 24.3 14.1A2 2 0 0 1 26 11z" fill="#facc15"/>`
+      },
+      {
+        name: "13. Split Top/Bottom",
+        desc: "Dvojfarebné horizontálne rozdelenie",
+        svg: `<polygon points="6,10 22,10 54,32 23,32" fill="#38bdf8"/><polygon points="23,32 54,32 22,54 6,54" fill="#0284c7"/><polygon points="26,10 36,10 59,32 39,32" fill="#34d399"/><polygon points="39,32 59,32 36,54 26,54" fill="#059669"/>`
+      },
+      {
+        name: "14. Gradient Sunset",
+        desc: "Plynulý prechod ružová → oranžová → žltá",
+        svg: `<defs><linearGradient id="g14a" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f43f5e"/><stop offset="100%" stop-color="#fb923c"/></linearGradient><linearGradient id="g14b" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fb923c"/><stop offset="100%" stop-color="#fde047"/></linearGradient></defs><path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="url(#g14a)"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="url(#g14b)"/>`
+      },
+      {
+        name: "15. Gradient Cyber Mint",
+        desc: "Plynulý prechod tyrkysová → smaragdová",
+        svg: `<defs><linearGradient id="g15a" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient><linearGradient id="g15b" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2dd4bf"/><stop offset="100%" stop-color="#4ade80"/></linearGradient></defs><path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="url(#g15a)"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="url(#g15b)"/>`
+      },
+      {
+        name: "16. Monochrome Silver",
+        desc: "Neutrálna biela + strieborná (pre tmavé UI)",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#94a3b8"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#f8fafc"/>`
+      },
+      {
+        name: "17. Deep Slate & Neon",
+        desc: "Tmavý podklad krídla + neónovo zelené čelo",
+        svg: `<path d="M5 10h16l34 22-34 22H5l18-22L5 10z" fill="#334155"/><path d="M24 10h11l24 22-24 22H24l15-22-15-22z" fill="#22c55e"/>`
+      },
+      {
+        name: "18. Wide Chevron + Core",
+        desc: "Široké krídlo + kompaktná stredová šípka",
+        svg: `<path d="M4 10h16l32 22-32 22H4l18-22L4 10z" fill="#0284c7"/><polygon points="28,16 58,32 28,48 36,32" fill="#38bdf8"/>`
+      },
+      {
+        name: "19. Sharp Speed Gap",
+        desc: "Väčšia medzera medzi krídlami • Rýchlosť",
+        svg: `<path d="M4 10h13l28 22-28 22H4l14-22L4 10z" fill="#ec4899"/><path d="M31 10h11l19 22-19 22H31l12-22-12-22z" fill="#22d3ee"/>`
+      },
+      {
+        name: "20. Solid Play + Wing Tail",
+        desc: "Plný play trojuholník vpredu + krídlo vzadu",
+        svg: `<path d="M5 12h12l24 20-24 20H5l14-20L5 12z" fill="#f59e0b"/><polygon points="26,11 59,32 26,53" fill="#10b981"/>`
+      }
+    ];
+
+    const grid = document.getElementById("grid");
+    const sizeRange = document.getElementById("sizeRange");
+    const sizeVal = document.getElementById("sizeVal");
+    const toast = document.getElementById("toast");
+
+    let currentBg = "bg-dark";
+    let currentSize = 124;
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.add("show");
+      setTimeout(() => toast.classList.remove("show"), 1800);
+    }
+
+    function render() {
+      grid.innerHTML = "";
+      VARIANTS.forEach((v, idx) => {
+        const card = document.createElement("div");
+        card.className = `card ${currentBg}`;
+
+        const displaySvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="${currentSize}" height="${currentSize}">${v.svg}</svg>`;
+        const exportSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">${v.svg}</svg>`;
+
+        card.innerHTML = `
+          <div class="icon-wrap">${displaySvg}</div>
+          <div class="meta">
+            <div class="meta-num">Variant #${String(idx + 1).padStart(2, "0")}</div>
+            <div class="meta-name">${v.name}</div>
+            <div class="meta-desc">${v.desc}</div>
+          </div>
+          <div class="actions">
+            <button class="copy-btn">Kopírovať SVG</button>
+            <button class="dl-btn">Stiahnuť</button>
+          </div>
+        `;
+
+        card.querySelector(".copy-btn").addEventListener("click", () => {
+          navigator.clipboard.writeText(exportSvg);
+          showToast(`${v.name} skopírovaný!`);
+        });
+
+        card.querySelector(".dl-btn").addEventListener("click", () => {
+          const blob = new Blob([exportSvg], { type: "image/svg+xml" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `nightrun-v${String(idx + 1).padStart(2, "0")}.svg`;
+          a.click();
+          URL.revokeObjectURL(url);
+        });
+
+        grid.appendChild(card);
+      });
+    }
+
+    document.querySelectorAll("#bgSwitch button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#bgSwitch button").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentBg = btn.dataset.bg;
+        document.querySelectorAll(".card").forEach(c => {
+          c.classList.remove("bg-dark", "bg-checker", "bg-light");
+          c.classList.add(currentBg);
+        });
+      });
+    });
+
+    sizeRange.addEventListener("input", () => {
+      currentSize = Number(sizeRange.value);
+      sizeVal.textContent = `${currentSize}px`;
+      document.querySelectorAll(".icon-wrap svg").forEach(svg => {
+        svg.setAttribute("width", currentSize);
+        svg.setAttribute("height", currentSize);
+      });
+    });
+
+    render();
+  </script>
+</body>
+</html>

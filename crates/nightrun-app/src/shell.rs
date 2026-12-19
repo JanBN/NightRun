@@ -17,7 +17,6 @@ use crate::dialogs::{
     ServiceDialogResult,
 };
 use crate::fonts::semibold;
-use crate::history_view;
 use crate::import_dialog::{self, ImportDialog, ImportDialogResult};
 use crate::inspector::{self, InspectorAction};
 use crate::mini_hud::{self, MiniHudAction};
@@ -50,36 +49,18 @@ impl NightRunApp {
                 && self.services_ui.ports_tab_active)
     }
 
-    fn is_history_visible(&self) -> bool {
-        self.active_view == ActiveView::History
-            || (self.active_view == ActiveView::Services
-                && self.services_ui.history_tab_open
-                && self.services_ui.history_tab_active
-                && !self.services_ui.ports_tab_active)
-    }
-
     fn is_ram_visible(&self) -> bool {
         self.active_view == ActiveView::Ram
             || (self.active_view == ActiveView::Services
                 && self.services_ui.ram_tab_open
                 && self.services_ui.ram_tab_active
-                && !self.services_ui.ports_tab_active
-                && !self.services_ui.history_tab_active)
+                && !self.services_ui.ports_tab_active)
     }
 
     fn open_ports_tab(&mut self) {
         self.active_view = ActiveView::Services;
         self.services_ui.ports_tab_open = true;
         self.services_ui.ports_tab_active = true;
-        self.services_ui.history_tab_active = false;
-        self.services_ui.ram_tab_active = false;
-    }
-
-    fn open_history_tab(&mut self) {
-        self.active_view = ActiveView::Services;
-        self.services_ui.history_tab_open = true;
-        self.services_ui.history_tab_active = true;
-        self.services_ui.ports_tab_active = false;
         self.services_ui.ram_tab_active = false;
     }
 
@@ -88,7 +69,6 @@ impl NightRunApp {
         self.services_ui.ram_tab_open = true;
         self.services_ui.ram_tab_active = true;
         self.services_ui.ports_tab_active = false;
-        self.services_ui.history_tab_active = false;
     }
 
     fn dispatch_ram(&mut self, actions: Vec<RamAction>) {
@@ -134,6 +114,11 @@ impl NightRunApp {
         if !self.mini_hud_applied {
             self.apply_mini_hud_viewport(&ctx);
         }
+
+        let ports_active = !self.settings.mini_hud_mode
+            && !self.theme_browser.open
+            && self.is_ports_visible();
+        self.set_ports_timer_active(ports_active);
 
         if self.settings.mini_hud_mode {
             if self.mini_hud_sync_frames > 0 {
@@ -238,6 +223,8 @@ impl NightRunApp {
                                 self.selected_key.as_ref(),
                                 &mut self.focus_search,
                                 self.settings.compact_density,
+                                self.settings.show_inspector,
+                                self.settings.refresh_interval,
                                 &mut actions,
                             );
                             self.dispatch_ports(actions, &ctx);
@@ -246,7 +233,6 @@ impl NightRunApp {
                             let mut actions = Vec::new();
                             let mut ports_actions = Vec::new();
                             let mut ram_actions = Vec::new();
-                            let mut clear_history = false;
                             let filtered =
                                 filter::filter_and_sort(&self.snapshot.entries, &self.filter);
                             let total = self.snapshot.entries.len();
@@ -254,9 +240,8 @@ impl NightRunApp {
                             let selected_key = self.selected_key.as_ref();
                             let focus_search = &mut self.focus_search;
                             let compact = self.settings.compact_density;
-                            let port_history = &self.port_history;
-                            let history_filter = &mut self.history_filter;
-                            let history_dev_only = &mut self.history_dev_only;
+                            let show_inspector = self.settings.show_inspector;
+                            let refresh_interval = self.settings.refresh_interval;
                             let ram_ui = &mut self.ram_ui;
                             let snapshot = &self.snapshot;
                             let services = &self.services;
@@ -277,16 +262,9 @@ impl NightRunApp {
                                         selected_key,
                                         focus_search,
                                         compact,
+                                        show_inspector,
+                                        refresh_interval,
                                         &mut ports_actions,
-                                    );
-                                },
-                                |ui| {
-                                    history_view::show(
-                                        ui,
-                                        port_history,
-                                        history_filter,
-                                        history_dev_only,
-                                        &mut clear_history,
                                     );
                                 },
                                 |ui| {
@@ -303,24 +281,6 @@ impl NightRunApp {
                             self.dispatch_services(actions, &ctx);
                             self.dispatch_ports(ports_actions, &ctx);
                             self.dispatch_ram(ram_actions);
-                            if clear_history {
-                                self.port_history.clear();
-                                self.toast(false, "Cleared session port history.");
-                            }
-                        }
-                        ActiveView::History => {
-                            let mut clear = false;
-                            history_view::show(
-                                ui,
-                                &self.port_history,
-                                &mut self.history_filter,
-                                &mut self.history_dev_only,
-                                &mut clear,
-                            );
-                            if clear {
-                                self.port_history.clear();
-                                self.toast(false, "Cleared session port history.");
-                            }
                         }
                         ActiveView::Ram => {
                             let mut ram_actions = Vec::new();
@@ -372,8 +332,6 @@ impl NightRunApp {
                 "Themes".to_string()
             } else if self.is_ports_visible() {
                 "Ports".to_string()
-            } else if self.is_history_visible() {
-                "History".to_string()
             } else if self.is_ram_visible() {
                 "RAM Usage".to_string()
             } else {
@@ -387,7 +345,6 @@ impl NightRunApp {
                             "Services".to_string()
                         }
                     }
-                    ActiveView::History => "History".to_string(),
                     ActiveView::Ram => "RAM Usage".to_string(),
                 }
             };
@@ -455,57 +412,6 @@ impl NightRunApp {
                 {
                     self.process_explorer = Some(ProcessExplorerDialog::open_all());
                 }
-
-                ui.add_space(4.0);
-
-                // Refresh interval selector
-                egui::ComboBox::from_id_salt("refresh-interval-combo")
-                    .width(74.0)
-                    .selected_text(self.settings.refresh_interval.label())
-                    .show_ui(ui, |ui| {
-                        for interval in RefreshInterval::ALL {
-                            if ui
-                                .selectable_label(
-                                    self.settings.refresh_interval == interval,
-                                    interval.label(),
-                                )
-                                .pointer()
-                                .clicked()
-                            {
-                                self.set_refresh_interval(interval);
-                            }
-                        }
-                    });
-
-                let paused = self.settings.refresh_interval == RefreshInterval::Paused;
-                if widgets::icon_button_tinted(
-                    ui,
-                    if paused { Icon::Play } else { Icon::Pause },
-                    if paused { "Resume auto-refresh" } else { "Pause auto-refresh" },
-                    if paused { Some(p.modified) } else { None },
-                    paused,
-                )
-                .clicked()
-                {
-                    self.toggle_pause();
-                }
-
-                if widgets::icon_button(ui, Icon::Refresh, "Refresh ports now (F5 / Ctrl+R)").clicked() {
-                    self.trigger_scan();
-                }
-
-                if widgets::icon_button_tinted(
-                    ui,
-                    Icon::SidebarRight,
-                    "Toggle Process Inspector (Ctrl+I)",
-                    None,
-                    self.settings.show_inspector,
-                )
-                .clicked()
-                {
-                    self.settings.show_inspector = !self.settings.show_inspector;
-                    self.settings.save();
-                }
             });
         });
     }
@@ -523,7 +429,6 @@ impl NightRunApp {
                     "Dev Services (Ctrl+1) · click to toggle sidebar",
                 ),
                 (ActiveView::Ports, Icon::Network, "Ports Table in Tab (Ctrl+2)"),
-                (ActiveView::History, Icon::History, "Session History in Tab (Ctrl+3)"),
                 (ActiveView::Ram, Icon::Cpu, "RAM Usage in Tab (Ctrl+4)"),
             ];
             for (view, icon, tip) in items {
@@ -535,10 +440,8 @@ impl NightRunApp {
                         ActiveView::Services => {
                             self.active_view == ActiveView::Services
                                 && !self.is_ports_visible()
-                                && !self.is_history_visible()
                                 && !self.is_ram_visible()
                         }
-                        ActiveView::History => self.is_history_visible(),
                         ActiveView::Ram => self.is_ram_visible(),
                     }
                 };
@@ -572,9 +475,6 @@ impl NightRunApp {
                         }
                         ActiveView::Ports => {
                             self.open_ports_tab();
-                        }
-                        ActiveView::History => {
-                            self.open_history_tab();
                         }
                         ActiveView::Ram => {
                             self.open_ram_tab();
@@ -628,7 +528,9 @@ impl NightRunApp {
             let ram = self.snapshot.total_ram_for_listening_mb();
 
             let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-            let live_color = if self.settings.refresh_interval == RefreshInterval::Paused {
+            let live_color = if self.settings.refresh_interval == RefreshInterval::Paused
+                || !self.ports_timer_active
+            {
                 p.modified
             } else {
                 p.added
@@ -794,14 +696,13 @@ impl NightRunApp {
             return;
         }
 
-        let (refresh, focus_f, toggle_insp, v1, v2, v3, v4) = ctx.input_mut(|i| {
+        let (refresh, focus_f, toggle_insp, v1, v2, v4) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::CTRL, Key::R),
                 i.consume_key(Modifiers::CTRL, Key::F),
                 i.consume_key(Modifiers::CTRL, Key::I),
                 i.consume_key(Modifiers::CTRL, Key::Num1),
                 i.consume_key(Modifiers::CTRL, Key::Num2),
-                i.consume_key(Modifiers::CTRL, Key::Num3),
                 i.consume_key(Modifiers::CTRL, Key::Num4),
             )
         });
@@ -819,14 +720,10 @@ impl NightRunApp {
         if v1 {
             self.active_view = ActiveView::Services;
             self.services_ui.ports_tab_active = false;
-            self.services_ui.history_tab_active = false;
             self.services_ui.ram_tab_active = false;
         }
         if v2 {
             self.open_ports_tab();
-        }
-        if v3 {
-            self.open_history_tab();
         }
         if v4 {
             self.open_ram_tab();
@@ -873,7 +770,6 @@ impl NightRunApp {
         // Ctrl+A / Delete in the Services sidebar (groups and services together).
         if self.active_view == ActiveView::Services
             && !self.services_ui.ports_tab_active
-            && !self.services_ui.history_tab_active
             && !self.services_ui.ram_tab_active
             && !ctx.egui_wants_keyboard_input()
         {
@@ -960,6 +856,13 @@ impl NightRunApp {
                 }
                 PortsAction::ExportCsv => self.export_filtered(false),
                 PortsAction::ExportJson => self.export_filtered(true),
+                PortsAction::ToggleInspector => {
+                    self.settings.show_inspector = !self.settings.show_inspector;
+                    self.settings.save();
+                }
+                PortsAction::RefreshNow => self.trigger_scan(),
+                PortsAction::TogglePause => self.toggle_pause(),
+                PortsAction::SetRefreshInterval(interval) => self.set_refresh_interval(interval),
             }
         }
     }
@@ -1068,7 +971,11 @@ impl NightRunApp {
                     }
                 }
                 ServicesAction::MoveToGroup { id, group } => {
-                    let target = group.trim().to_string();
+                    let target = if group.trim() == "Ungrouped" {
+                        "Ungrouped".to_string()
+                    } else {
+                        nightrun_core::model::normalize_group_path(&group)
+                    };
                     if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
                         svc.group = if target == "Ungrouped" {
                             String::new()
@@ -1124,7 +1031,6 @@ impl NightRunApp {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.selected_id = Some(svc.id);
                                 self.services_ui.ports_tab_active = false;
-                                self.services_ui.history_tab_active = false;
                                 self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Started '{}'.", svc.name));
                             }
@@ -1140,7 +1046,6 @@ impl NightRunApp {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.selected_id = Some(svc.id);
                                 self.services_ui.ports_tab_active = false;
-                                self.services_ui.history_tab_active = false;
                                 self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Started '{}' in new tab.", svc.name));
                             }
@@ -1159,7 +1064,6 @@ impl NightRunApp {
                             Ok(run_id) => {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.ports_tab_active = false;
-                                self.services_ui.history_tab_active = false;
                                 self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Restarted '{}'.", svc.name));
                             }
@@ -1186,7 +1090,6 @@ impl NightRunApp {
                             Ok(()) => {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.ports_tab_active = false;
-                                self.services_ui.history_tab_active = false;
                                 self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Restarted '{}'.", svc.name));
                             }
@@ -1303,10 +1206,39 @@ impl NightRunApp {
                 ServicesAction::NewGroup => {
                     self.group_dialog = Some(GroupDialog::new_empty());
                 }
+                ServicesAction::NewSubgroup(parent) => {
+                    let color = self.services_ui.group_color(&parent);
+                    self.group_dialog = Some(GroupDialog::new_subgroup(&parent, color));
+                }
                 ServicesAction::EditGroup(name) => {
                     let color = self.services_ui.group_color(&name);
                     let pinned = self.services_ui.group_pinned(&name);
                     self.group_dialog = Some(GroupDialog::rename(&name, color, pinned));
+                }
+                ServicesAction::MoveGroupIntoGroup {
+                    group,
+                    target_group,
+                } => {
+                    let leaf = nightrun_core::model::group_leaf_name(&group).to_string();
+                    let target_norm = nightrun_core::model::normalize_group_path(&target_group);
+                    if !leaf.is_empty()
+                        && !target_norm.is_empty()
+                        && target_norm != "Ungrouped"
+                        && !nightrun_core::model::is_group_or_descendant(&target_norm, &group)
+                    {
+                        let new_prefix = format!("{target_norm} / {leaf}");
+                        if new_prefix != group {
+                            rename_group_subtree(
+                                &mut self.services,
+                                &mut self.services_ui.view,
+                                &group,
+                                &new_prefix,
+                            );
+                            let _ = config::save_services(&self.services);
+                            let _ = config::save_services_view(&self.services_ui.view);
+                            self.toast(false, format!("Moved '{group}' into '{target_norm}'."));
+                        }
+                    }
                 }
                 ServicesAction::ToggleGroupPin(name) => {
                     let actual_key = if name.starts_with("dir::")
@@ -1349,13 +1281,24 @@ impl NightRunApp {
                     );
                 }
                 ServicesAction::DeleteGroup(name) => {
-                    self.services_ui.view.group_meta.remove(&name);
-                    self.services_ui.view.group_order.retain(|g| g != &name);
-                    self.services_ui.view.collapsed_groups.remove(&name);
-                    self.services_ui.selected_groups.remove(&name);
+                    self.services_ui
+                        .view
+                        .group_meta
+                        .retain(|k, _| !nightrun_core::model::is_group_or_descendant(k, &name));
+                    self.services_ui
+                        .view
+                        .group_order
+                        .retain(|g| !nightrun_core::model::is_group_or_descendant(g, &name));
+                    self.services_ui
+                        .view
+                        .collapsed_groups
+                        .retain(|k| !nightrun_core::model::is_group_or_descendant(k, &name));
+                    self.services_ui
+                        .selected_groups
+                        .retain(|k| !nightrun_core::model::is_group_or_descendant(k, &name));
                     let mut changed = false;
                     for s in &mut self.services {
-                        if s.group.trim() == name {
+                        if nightrun_core::model::is_group_or_descendant(&s.group, &name) {
                             s.group.clear();
                             changed = true;
                         }
@@ -1368,20 +1311,29 @@ impl NightRunApp {
                 }
                 ServicesAction::DeleteGroups(names) => {
                     let count = names.len();
-                    let name_set: std::collections::HashSet<&str> =
-                        names.iter().map(|s| s.as_str()).collect();
-                    for name in &names {
-                        self.services_ui.view.group_meta.remove(name);
-                        self.services_ui.view.collapsed_groups.remove(name);
-                        self.services_ui.selected_groups.remove(name);
-                    }
+                    let matches_any = |g: &str| {
+                        names
+                            .iter()
+                            .any(|n| nightrun_core::model::is_group_or_descendant(g, n))
+                    };
+                    self.services_ui
+                        .view
+                        .group_meta
+                        .retain(|k, _| !matches_any(k));
+                    self.services_ui
+                        .view
+                        .collapsed_groups
+                        .retain(|k| !matches_any(k));
+                    self.services_ui
+                        .selected_groups
+                        .retain(|k| !matches_any(k));
                     self.services_ui
                         .view
                         .group_order
-                        .retain(|g| !name_set.contains(g.as_str()));
+                        .retain(|g| !matches_any(g));
                     let mut changed = false;
                     for s in &mut self.services {
-                        if name_set.contains(s.group.trim()) {
+                        if matches_any(&s.group) {
                             s.group.clear();
                             changed = true;
                         }
@@ -1431,15 +1383,16 @@ impl NightRunApp {
                     let _ = config::save_services_view(&self.services_ui.view);
                 }
                 ServicesAction::StartGroups(groups) => {
-                    let name_set: std::collections::HashSet<&str> =
-                        groups.iter().map(|s| s.as_str()).collect();
                     let to_start: Vec<_> = self
                         .services
                         .iter()
                         .filter(|s| {
-                            let g = s.group.trim();
-                            let key = if g.is_empty() { "Ungrouped" } else { g };
-                            name_set.contains(key)
+                            let g = nightrun_core::model::normalize_group_path(&s.group);
+                            let key = if g.is_empty() { "Ungrouped" } else { g.as_str() };
+                            groups.iter().any(|target| {
+                                key == target
+                                    || nightrun_core::model::is_group_or_descendant(key, target)
+                            })
                         })
                         .cloned()
                         .collect();
@@ -1451,13 +1404,14 @@ impl NightRunApp {
                     }
                 }
                 ServicesAction::StopGroups(groups) => {
-                    let name_set: std::collections::HashSet<&str> =
-                        groups.iter().map(|s| s.as_str()).collect();
                     let mut mgr = self.service_mgr.lock().unwrap();
                     for svc in &self.services {
-                        let g = svc.group.trim();
-                        let key = if g.is_empty() { "Ungrouped" } else { g };
-                        if name_set.contains(key) {
+                        let g = nightrun_core::model::normalize_group_path(&svc.group);
+                        let key = if g.is_empty() { "Ungrouped" } else { g.as_str() };
+                        if groups.iter().any(|target| {
+                            key == target
+                                || nightrun_core::model::is_group_or_descendant(key, target)
+                        }) {
                             mgr.stop(&svc.id, &self.snapshot);
                         }
                     }
@@ -1549,7 +1503,11 @@ impl NightRunApp {
                     }
                 }
                 ServicesAction::MoveServicesToGroup { ids, group } => {
-                    let target = group.trim().to_string();
+                    let target = if group.trim() == "Ungrouped" {
+                        "Ungrouped".to_string()
+                    } else {
+                        nightrun_core::model::normalize_group_path(&group)
+                    };
                     let id_set: std::collections::HashSet<&str> =
                         ids.iter().map(|s| s.as_str()).collect();
                     let mut changed = false;
@@ -1631,7 +1589,6 @@ impl NightRunApp {
                 Some(QuickPick::Service(id)) => {
                     self.active_view = ActiveView::Services;
                     self.services_ui.ports_tab_active = false;
-                    self.services_ui.history_tab_active = false;
                     self.services_ui.ram_tab_active = false;
                     self.services_ui.selected_id = Some(id);
                 }
@@ -1760,46 +1717,35 @@ impl NightRunApp {
                     color,
                     pinned,
                 }) => {
-                    if let Some(orig) = original_name
-                        && orig != name
-                    {
-                        self.services_ui.view.group_meta.remove(&orig);
-                        if let Some(pos) = self
-                            .services_ui
-                            .view
-                            .group_order
-                            .iter()
-                            .position(|g| g == &orig)
+                    let name = nightrun_core::model::normalize_group_path(&name);
+                    if name.is_empty() {
+                        self.toast(true, "Group name cannot be empty.");
+                    } else {
+                        if let Some(orig) = original_name
+                            && orig != name
                         {
-                            self.services_ui.view.group_order[pos] = name.clone();
-                        }
-                        if self.services_ui.view.collapsed_groups.remove(&orig) {
-                            self.services_ui.view.collapsed_groups.insert(name.clone());
-                        }
-                        let mut changed = false;
-                        for s in &mut self.services {
-                            if s.group.trim() == orig {
-                                s.group = name.clone();
-                                changed = true;
-                            }
-                        }
-                        if changed {
+                            rename_group_subtree(
+                                &mut self.services,
+                                &mut self.services_ui.view,
+                                &orig,
+                                &name,
+                            );
                             let _ = config::save_services(&self.services);
                         }
+                        self.services_ui.view.group_meta.insert(
+                            name.clone(),
+                            ServiceGroupMeta {
+                                name: name.clone(),
+                                color,
+                                pinned,
+                            },
+                        );
+                        if !self.services_ui.view.group_order.contains(&name) {
+                            self.services_ui.view.group_order.push(name.clone());
+                        }
+                        let _ = config::save_services_view(&self.services_ui.view);
+                        self.toast(false, format!("Saved group '{name}'."));
                     }
-                    self.services_ui.view.group_meta.insert(
-                        name.clone(),
-                        ServiceGroupMeta {
-                            name: name.clone(),
-                            color,
-                            pinned,
-                        },
-                    );
-                    if !self.services_ui.view.group_order.contains(&name) {
-                        self.services_ui.view.group_order.push(name.clone());
-                    }
-                    let _ = config::save_services_view(&self.services_ui.view);
-                    self.toast(false, format!("Saved group '{name}'."));
                 }
                 None => self.group_dialog = Some(dlg),
             }
@@ -1928,10 +1874,8 @@ impl NightRunApp {
             CommandAction::SwitchServices => {
                 self.active_view = ActiveView::Services;
                 self.services_ui.ports_tab_active = false;
-                self.services_ui.history_tab_active = false;
                 self.services_ui.ram_tab_active = false;
             }
-            CommandAction::SwitchHistory => self.open_history_tab(),
             CommandAction::ToggleInspector => {
                 self.settings.show_inspector = !self.settings.show_inspector;
                 self.settings.save();
@@ -2437,7 +2381,6 @@ impl NightRunApp {
                     }
                     self.active_view = ActiveView::Services;
                     self.services_ui.ports_tab_active = false;
-                    self.services_ui.history_tab_active = false;
                     self.services_ui.ram_tab_active = false;
                     self.services_ui.selected_id = Some(id);
                 }
@@ -2496,3 +2439,59 @@ fn open_terminal_in(dir: &str) {
 
 #[cfg(not(windows))]
 fn open_terminal_in(_dir: &str) {}
+
+fn rename_group_subtree(
+    services: &mut [nightrun_core::model::DevServiceConfig],
+    view: &mut nightrun_core::model::ServiceViewConfig,
+    old_prefix: &str,
+    new_prefix: &str,
+) {
+    let mut updated_meta = Vec::new();
+    let old_keys: Vec<String> = view
+        .group_meta
+        .keys()
+        .filter(|k| nightrun_core::model::is_group_or_descendant(k, old_prefix))
+        .cloned()
+        .collect();
+    for k in old_keys {
+        if let Some(mut meta) = view.group_meta.remove(&k)
+            && let Some(new_k) = nightrun_core::model::replace_group_prefix(&k, old_prefix, new_prefix)
+        {
+            meta.name = new_k.clone();
+            updated_meta.push((new_k, meta));
+        }
+    }
+    for (k, meta) in updated_meta {
+        view.group_meta.insert(k, meta);
+    }
+
+    for g in &mut view.group_order {
+        if let Some(new_g) = nightrun_core::model::replace_group_prefix(g, old_prefix, new_prefix) {
+            *g = new_g;
+        }
+    }
+    if !new_prefix.is_empty() && !view.group_order.contains(&new_prefix.to_string()) {
+        view.group_order.push(new_prefix.to_string());
+    }
+
+    let old_collapsed: Vec<String> = view
+        .collapsed_groups
+        .iter()
+        .filter(|k| nightrun_core::model::is_group_or_descendant(k, old_prefix))
+        .cloned()
+        .collect();
+    for k in old_collapsed {
+        view.collapsed_groups.remove(&k);
+        if let Some(new_k) = nightrun_core::model::replace_group_prefix(&k, old_prefix, new_prefix) {
+            view.collapsed_groups.insert(new_k);
+        }
+    }
+
+    for svc in services {
+        if let Some(new_g) =
+            nightrun_core::model::replace_group_prefix(&svc.group, old_prefix, new_prefix)
+        {
+            svc.group = new_g;
+        }
+    }
+}

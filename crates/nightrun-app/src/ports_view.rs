@@ -6,7 +6,7 @@ use crate::theme::{Palette, Radius, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 use egui::{Color32, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use nightrun_core::model::{
-    FilterState, PortEntry, PortKey, ProtoFilter, SortColumn, SortDir, TcpState,
+    FilterState, PortEntry, PortKey, ProtoFilter, RefreshInterval, SortColumn, SortDir, TcpState,
 };
 
 pub enum PortsAction {
@@ -21,6 +21,10 @@ pub enum PortsAction {
     AddAsService(PortEntry),
     ExportCsv,
     ExportJson,
+    ToggleInspector,
+    RefreshNow,
+    TogglePause,
+    SetRefreshInterval(RefreshInterval),
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,8 @@ pub fn show(
     selected: Option<&PortKey>,
     focus_search: &mut bool,
     compact: bool,
+    show_inspector: bool,
+    refresh_interval: RefreshInterval,
     actions: &mut Vec<PortsAction>,
 ) {
     let p = Palette::of(ui);
@@ -113,6 +119,56 @@ pub fn show(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button_tinted(
+                        ui,
+                        Icon::SidebarRight,
+                        "Toggle Process Inspector (Ctrl+I)",
+                        None,
+                        show_inspector,
+                    )
+                    .clicked()
+                    {
+                        actions.push(PortsAction::ToggleInspector);
+                    }
+
+                    egui::ComboBox::from_id_salt("ports-refresh-interval-combo")
+                        .width(74.0)
+                        .selected_text(refresh_interval.label())
+                        .show_ui(ui, |ui| {
+                            for interval in RefreshInterval::ALL {
+                                if ui
+                                    .selectable_label(refresh_interval == interval, interval.label())
+                                    .pointer()
+                                    .clicked()
+                                {
+                                    actions.push(PortsAction::SetRefreshInterval(interval));
+                                }
+                            }
+                        });
+
+                    let paused = refresh_interval == RefreshInterval::Paused;
+                    if widgets::icon_button_tinted(
+                        ui,
+                        if paused { Icon::Play } else { Icon::Pause },
+                        if paused {
+                            "Resume auto-refresh"
+                        } else {
+                            "Pause auto-refresh"
+                        },
+                        if paused { Some(p.modified) } else { None },
+                        paused,
+                    )
+                    .clicked()
+                    {
+                        actions.push(PortsAction::TogglePause);
+                    }
+
+                    if widgets::icon_button(ui, Icon::Refresh, "Refresh ports now (F5 / Ctrl+R)")
+                        .clicked()
+                    {
+                        actions.push(PortsAction::RefreshNow);
+                    }
+
                     if widgets::icon_button(ui, Icon::Download, "Export filtered ports as CSV")
                         .clicked()
                     {
