@@ -855,6 +855,33 @@ impl ServiceManager {
     }
 }
 
+/// Finds a listening `PortEntry` owned strictly by `runtime`'s spawned PID or any of its descendants.
+pub fn find_owned_live_port<'a>(
+    runtime: Option<&ServiceRuntime>,
+    snapshot: &'a PortSnapshot,
+) -> Option<&'a PortEntry> {
+    let rt = runtime?;
+    let mut owned: HashSet<u32> = rt.descendant_pids.iter().copied().collect();
+    if let Some(pid) = rt.pid {
+        owned.insert(pid);
+        for (desc_pid, _) in tree::descendants_with_depth(pid, &snapshot.processes) {
+            owned.insert(desc_pid);
+        }
+    }
+    for dpid in &rt.descendant_pids {
+        for (desc_pid, _) in tree::descendants_with_depth(*dpid, &snapshot.processes) {
+            owned.insert(desc_pid);
+        }
+    }
+    if owned.is_empty() {
+        return None;
+    }
+    snapshot
+        .entries
+        .iter()
+        .find(|e| e.state.is_listening() && owned.contains(&e.pid))
+}
+
 /// Automatically links a configured Dev Service to its live listening `PortEntry`, if any.
 /// Priority:
 /// 1. Listening port matching `service.expected_port`
@@ -873,27 +900,7 @@ pub fn find_live_port<'a>(
         return Some(entry);
     }
 
-    if let Some(rt) = runtime {
-        let mut owned: HashSet<u32> = rt.descendant_pids.iter().copied().collect();
-        if let Some(pid) = rt.pid {
-            owned.insert(pid);
-            for (desc_pid, _) in tree::descendants_with_depth(pid, &snapshot.processes) {
-                owned.insert(desc_pid);
-            }
-        }
-        for dpid in &rt.descendant_pids {
-            for (desc_pid, _) in tree::descendants_with_depth(*dpid, &snapshot.processes) {
-                owned.insert(desc_pid);
-            }
-        }
-        if !owned.is_empty() {
-            return snapshot
-                .entries
-                .iter()
-                .find(|e| e.state.is_listening() && owned.contains(&e.pid));
-        }
-    }
-    None
+    find_owned_live_port(runtime, snapshot)
 }
 
 /// Script entry parsed from a project's `package.json`.

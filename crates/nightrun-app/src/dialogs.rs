@@ -199,7 +199,6 @@ pub struct ServiceDialog {
     pub expected_port_text: String,
     pub auto_restart: bool,
     pub pinned: bool,
-    pub hud: bool,
     pub group: String,
     pub notes: String,
     pub color: ServiceColor,
@@ -226,7 +225,6 @@ impl ServiceDialog {
             expected_port_text: String::new(),
             auto_restart: false,
             pinned: false,
-            hud: false,
             group: if group.trim().is_empty() {
                 "Local".to_string()
             } else {
@@ -253,7 +251,6 @@ impl ServiceDialog {
             expected_port_text: cfg.expected_port.map(|p| p.to_string()).unwrap_or_default(),
             auto_restart: cfg.auto_restart,
             pinned: cfg.pinned,
-            hud: cfg.hud,
             group: cfg.group.clone(),
             notes: cfg.notes.clone(),
             color: cfg.color,
@@ -278,7 +275,6 @@ impl ServiceDialog {
             expected_port_text: port.to_string(),
             auto_restart: false,
             pinned: false,
-            hud: false,
             group: "Local".to_string(),
             notes: String::new(),
             color: ServiceColor::Teal,
@@ -623,7 +619,6 @@ pub fn show_service_dialog(
                         ui.checkbox(&mut dlg.auto_restart, "Auto-restart on exit");
                         ui.add_space(8.0);
                         ui.checkbox(&mut dlg.pinned, "Pin to top");
-                        ui.checkbox(&mut dlg.hud, "Show in Mini-HUD");
                     });
                     ui.end_row();
                 });
@@ -667,7 +662,7 @@ pub fn show_service_dialog(
                                 icon: dlg.icon,
                                 runner: dlg.runner,
                                 pinned: dlg.pinned,
-                                hud: dlg.hud,
+                                hud: false,
                                 notes: dlg.notes.trim().to_string(),
                             }));
                         }

@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ pub struct AutoHudShared {
     pub pinned_ports: HashSet<u16>,
     pub service_mgr: Option<Arc<Mutex<ServiceManager>>>,
     pub scan_rx: Option<Arc<Mutex<Receiver<PortSnapshot>>>>,
+    pub(crate) scan_tx: Option<Sender<crate::ScanCmd>>,
     pub pending_actions: Vec<MiniHudAction>,
     pub running_count: usize,
 }
@@ -86,6 +87,10 @@ impl AutoHudWatcher {
                 s.visible = false;
             }
         }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.shared.lock().map(|s| s.visible).unwrap_or(false)
     }
 
     pub fn restore_root_window(&self) {
@@ -155,6 +160,10 @@ fn watcher_loop(
                 if desired {
                     s.sync_frames = 3;
                     s.hud_state.reset_collapsed();
+                    if let Some(tx) = &s.scan_tx {
+                        let _ = tx.send(crate::ScanCmd::SetActive(true));
+                        let _ = tx.send(crate::ScanCmd::ScanNow);
+                    }
                 }
             }
             ctx.send_viewport_cmd_to(hud_id, egui::ViewportCommand::Visible(desired));

@@ -61,8 +61,9 @@ pub enum ActiveView {
     Ram,
 }
 
-enum ScanCmd {
+pub(crate) enum ScanCmd {
     ScanNow,
+    Burst(Duration),
     SetInterval(RefreshInterval),
     SetActive(bool),
     Shutdown,
@@ -128,12 +129,23 @@ impl NightRunApp {
             let mut scanner = PortScanner::new();
             let mut interval = initial_interval;
             let mut active = false;
+            let mut burst_until: Option<Instant> = None;
+            let wake = || {
+                bg_ctx.request_repaint();
+                bg_ctx.request_repaint_of(auto_hud::auto_hud_viewport_id());
+            };
             // Perform initial scan immediately.
             let _ = snap_tx.send(scanner.scan());
-            bg_ctx.request_repaint();
+            wake();
 
             loop {
-                let wait = if active {
+                let burst_active = burst_until.is_some_and(|u| Instant::now() < u);
+                if !burst_active {
+                    burst_until = None;
+                }
+                let wait = if burst_active {
+                    Duration::from_millis(300)
+                } else if active {
                     interval
                         .millis()
                         .map(Duration::from_millis)
@@ -144,7 +156,16 @@ impl NightRunApp {
                 match cmd_rx.recv_timeout(wait) {
                     Ok(ScanCmd::ScanNow) => {
                         let _ = snap_tx.send(scanner.scan());
-                        bg_ctx.request_repaint();
+                        wake();
+                    }
+                    Ok(ScanCmd::Burst(dur)) => {
+                        let next_until = Instant::now() + dur;
+                        burst_until = Some(match burst_until {
+                            Some(prev) => prev.max(next_until),
+                            None => next_until,
+                        });
+                        let _ = snap_tx.send(scanner.scan());
+                        wake();
                     }
                     Ok(ScanCmd::SetInterval(next)) => {
                         interval = next;
@@ -154,14 +175,14 @@ impl NightRunApp {
                         active = next_active;
                         if became_active && interval != RefreshInterval::Paused {
                             let _ = snap_tx.send(scanner.scan());
-                            bg_ctx.request_repaint();
+                            wake();
                         }
                     }
                     Ok(ScanCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if active && interval != RefreshInterval::Paused {
+                        if burst_active || (active && interval != RefreshInterval::Paused) {
                             let _ = snap_tx.send(scanner.scan());
-                            bg_ctx.request_repaint();
+                            wake();
                         }
                     }
                 }
@@ -185,6 +206,7 @@ impl NightRunApp {
         if let Ok(mut s) = auto_hud.shared.lock() {
             s.service_mgr = Some(Arc::clone(&service_mgr));
             s.scan_rx = Some(Arc::clone(&scan_rx));
+            s.scan_tx = Some(cmd_tx.clone());
         }
 
         Self {
@@ -347,6 +369,10 @@ impl NightRunApp {
 
     pub fn trigger_scan(&self) {
         let _ = self.scan_tx.send(ScanCmd::ScanNow);
+    }
+
+    pub fn trigger_scan_burst(&self, dur: Duration) {
+        let _ = self.scan_tx.send(ScanCmd::Burst(dur));
     }
 
     pub fn set_ports_timer_active(&mut self, active: bool) {

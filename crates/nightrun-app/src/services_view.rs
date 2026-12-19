@@ -28,9 +28,6 @@ pub enum ServicesAction {
     Duplicate(String),
     Delete(String),
     TogglePin(String),
-    /// Show/hide the service in the Mini-HUD.
-    ToggleHud(String),
-    SetServicesHud { ids: Vec<String>, hud: bool },
     MoveToGroup { id: String, group: String },
     MoveRelative { id: String, target_id: String, after: bool, target_group: Option<String> },
     Start(String),
@@ -168,6 +165,10 @@ pub struct ServicesUiState {
     tab_drag: Option<u64>,
     /// Run-tab groups collapsed into a single chip (Chrome-style tab groups).
     collapsed_run_groups: HashSet<String>,
+    /// Group path keys explicitly collapsed while a search filter is active.
+    /// Cleared when the search query is emptied so normal `view.collapsed_groups`
+    /// state is preserved.
+    search_collapsed: HashSet<String>,
     /// Run shown in the right pane when the workbench is split in two.
     pub split_run_id: Option<u64>,
     /// Whether the right pane (instead of the left) receives tab clicks.
@@ -212,6 +213,7 @@ impl Default for ServicesUiState {
             drag: None,
             tab_drag: None,
             collapsed_run_groups: HashSet::new(),
+            search_collapsed: HashSet::new(),
             split_run_id: None,
             split_focus_right: false,
             split_ratio: 0.5,
@@ -306,6 +308,67 @@ impl ServicesUiState {
             || self.view.running_only
             || self.view.errors_only
             || self.view.runner_filter.is_some()
+    }
+
+    fn has_search_query(&self) -> bool {
+        !self.search.trim().is_empty()
+    }
+
+    /// Whether a group row is expanded. When a search filter is active, groups
+    /// start expanded unless the user explicitly collapsed them during the search.
+    fn is_group_open(&self, path_key: &str, has_search: bool) -> bool {
+        if has_search {
+            !self.search_collapsed.contains(path_key)
+        } else {
+            !self.view.collapsed_groups.contains(path_key)
+        }
+    }
+
+    /// Toggle a group's collapsed state. Returns `true` when the persisted
+    /// `view.collapsed_groups` changed (i.e. no search filter is active).
+    fn toggle_group_collapsed(&mut self, path_key: &str) -> bool {
+        if self.has_search_query() {
+            if !self.search_collapsed.remove(path_key) {
+                self.search_collapsed.insert(path_key.to_string());
+            }
+            false
+        } else {
+            if !self.view.collapsed_groups.remove(path_key) {
+                self.view.collapsed_groups.insert(path_key.to_string());
+            }
+            true
+        }
+    }
+
+    /// Expand all groups. Returns `true` when persisted `view.collapsed_groups` changed.
+    fn expand_all_groups(&mut self) -> bool {
+        if self.has_search_query() {
+            self.search_collapsed.clear();
+            false
+        } else {
+            self.view.collapsed_groups.clear();
+            true
+        }
+    }
+
+    /// Collapse all given group keys. Returns `true` when persisted `view.collapsed_groups` changed.
+    fn collapse_all_groups(&mut self, keys: impl IntoIterator<Item = String>) -> bool {
+        if self.has_search_query() {
+            self.search_collapsed.extend(keys);
+            false
+        } else {
+            self.view.collapsed_groups.extend(keys);
+            true
+        }
+    }
+
+    fn clear_filters(&mut self) {
+        self.search.clear();
+        self.view.search.clear();
+        self.search_collapsed.clear();
+        self.view.running_only = false;
+        self.view.errors_only = false;
+        self.view.runner_filter = None;
     }
 }
 
@@ -1578,11 +1641,7 @@ pub fn show(
                                         )
                                         .clicked()
                                     {
-                                        state.search.clear();
-                                        state.view.search.clear();
-                                        state.view.running_only = false;
-                                        state.view.errors_only = false;
-                                        state.view.runner_filter = None;
+                                        state.clear_filters();
                                         actions.push(ServicesAction::ViewConfigChanged);
                                     }
 
@@ -1596,8 +1655,9 @@ pub fn show(
                                     )
                                     .clicked()
                                     {
-                                        state.view.collapsed_groups.clear();
-                                        actions.push(ServicesAction::ViewConfigChanged);
+                                        if state.expand_all_groups() {
+                                            actions.push(ServicesAction::ViewConfigChanged);
+                                        }
                                     }
                                     if paint_toolbar_icon_btn(
                                         ui,
@@ -1608,15 +1668,15 @@ pub fn show(
                                     )
                                     .clicked()
                                     {
-                                        for g in collect_all_group_path_keys(
+                                        let keys = collect_all_group_path_keys(
                                             services_list,
                                             manager,
                                             snapshot,
                                             state,
-                                        ) {
-                                            state.view.collapsed_groups.insert(g);
+                                        );
+                                        if state.collapse_all_groups(keys) {
+                                            actions.push(ServicesAction::ViewConfigChanged);
                                         }
-                                        actions.push(ServicesAction::ViewConfigChanged);
                                     }
 
                                     // More actions menu (⋯)
@@ -1639,30 +1699,27 @@ pub fn show(
                                         }
                                         ui.separator();
                                         if ui.button("Expand All Groups").clicked() {
-                                            state.view.collapsed_groups.clear();
-                                            actions.push(ServicesAction::ViewConfigChanged);
+                                            if state.expand_all_groups() {
+                                                actions.push(ServicesAction::ViewConfigChanged);
+                                            }
                                             ui.close();
                                         }
                                         if ui.button("Collapse All Groups").clicked() {
-                                            for g in collect_all_group_path_keys(
+                                            let keys = collect_all_group_path_keys(
                                                 services_list,
                                                 manager,
                                                 snapshot,
                                                 state,
-                                            ) {
-                                                state.view.collapsed_groups.insert(g);
+                                            );
+                                            if state.collapse_all_groups(keys) {
+                                                actions.push(ServicesAction::ViewConfigChanged);
                                             }
-                                            actions.push(ServicesAction::ViewConfigChanged);
                                             ui.close();
                                         }
                                         if state.has_active_filters() {
                                             ui.separator();
                                             if ui.button("Clear All Filters").clicked() {
-                                                state.search.clear();
-                                                state.view.search.clear();
-                                                state.view.running_only = false;
-                                                state.view.errors_only = false;
-                                                state.view.runner_filter = None;
+                                                state.clear_filters();
                                                 actions.push(ServicesAction::ViewConfigChanged);
                                                 ui.close();
                                             }
@@ -1885,6 +1942,9 @@ pub fn show(
                             });
                             if state.search != prev_search {
                                 state.view.search = state.search.clone();
+                                if state.search.trim().is_empty() {
+                                    state.search_collapsed.clear();
+                                }
                                 actions.push(ServicesAction::ViewConfigChanged);
                             }
                         });
@@ -2123,11 +2183,7 @@ pub fn show(
                                     );
                                     ui.add_space(6.0);
                                     if ui.button("Clear Filters").clicked() {
-                                        state.search.clear();
-                                        state.view.search.clear();
-                                        state.view.running_only = false;
-                                        state.view.errors_only = false;
-                                        state.view.runner_filter = None;
+                                        state.clear_filters();
                                         actions.push(ServicesAction::ViewConfigChanged);
                                     }
                                 });
@@ -3160,7 +3216,7 @@ fn render_group_level<'a>(
                 .filter(|s| manager.runtime(&s.id).is_some_and(|r| r.has_errors()))
                 .count();
             let grp_ids: Vec<String> = sub_items.iter().map(|s| s.id.clone()).collect();
-            let open = !state.view.collapsed_groups.contains(&path_key) || !q.is_empty();
+            let open = state.is_group_open(&path_key, !q.is_empty());
             let folder_color = group_folder_color(&gname, state, dim, p);
 
             // For Directory rows, capture a representative full path for tooltip / Open Folder
@@ -3395,7 +3451,7 @@ fn render_hierarchical_group_level<'a>(
                 .filter(|s| manager.runtime(&s.id).is_some_and(|r| r.has_errors()))
                 .count();
             let grp_ids: Vec<String> = b.all_items.iter().map(|s| s.id.clone()).collect();
-            let open = !state.view.collapsed_groups.contains(&path_key) || !q.is_empty();
+            let open = state.is_group_open(&path_key, !q.is_empty());
             let folder_color = group_folder_color(&b.full_key, state, dim, p);
 
             let dir_full_path = if dim == ServiceGroupBy::Directory {
@@ -3781,10 +3837,9 @@ fn render_group_row(
             } else {
                 None
             };
-            if !state.view.collapsed_groups.remove(path_key) {
-                state.view.collapsed_groups.insert(path_key.to_string());
+            if state.toggle_group_collapsed(path_key) {
+                actions.push(ServicesAction::ViewConfigChanged);
             }
-            actions.push(ServicesAction::ViewConfigChanged);
         }
     }
 
@@ -4134,8 +4189,6 @@ fn render_service_row(
         let restart_r = Rect::from_center_size(pos2(rx - 9.5, cy), btn_size);
         rx -= 21.0;
         let stop_r = Rect::from_center_size(pos2(rx - 9.5, cy), btn_size);
-        rx -= 21.0;
-        let hud_r = Rect::from_center_size(pos2(rx - 9.5, cy), btn_size);
         rx -= 24.0;
 
         let n_resp = ui.interact(
@@ -4153,29 +4206,8 @@ fn render_service_row(
             ui.scope_id().with(("svc-stp", &svc.id)),
             if interactive { Sense::click() } else { Sense::hover() },
         );
-        let h_resp = ui.interact(
-            hud_r,
-            ui.scope_id().with(("svc-hud", &svc.id)),
-            if interactive { Sense::click() } else { Sense::hover() },
-        );
 
         let dim_alpha = if hovered { 1.0 } else { 0.45 };
-        if h_resp.hovered() {
-            ui.painter().rect_filled(hud_r, 3.0, p.accent.gamma_multiply(0.2));
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let hud_col = if svc.hud {
-            p.accent
-        } else {
-            p.text_dim.gamma_multiply(if h_resp.hovered() {
-                1.0
-            } else if hovered {
-                0.45
-            } else {
-                0.25
-            })
-        };
-        widgets::paint_icon(ui.painter(), hud_r.shrink(4.0), Icon::MiniHud, hud_col);
         if s_resp.hovered() {
             ui.painter().rect_filled(stop_r, 3.0, p.deleted.gamma_multiply(0.2));
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -4219,16 +4251,6 @@ fn render_service_row(
                 handled_btn = true;
             } else if r_resp.on_hover_text("Restart service").clicked() {
                 actions.push(ServicesAction::Restart(svc.id.clone()));
-                handled_btn = true;
-            } else if h_resp
-                .on_hover_text(if svc.hud {
-                    "Shown in Mini-HUD · click to remove"
-                } else {
-                    "Show in Mini-HUD"
-                })
-                .clicked()
-            {
-                actions.push(ServicesAction::ToggleHud(svc.id.clone()));
                 handled_btn = true;
             }
         }
@@ -4337,44 +4359,30 @@ fn render_service_row(
             actions.push(ServicesAction::StartRun(svc.id.clone()));
             handled_btn = true;
         }
-        // One-click pins: faded until set / hovered. [HUD] [Top] [Play]
+        // One-click pin: faded until set / hovered. [Top] [Play]
         let top_r = Rect::from_center_size(pos2(play_r.left() - 12.0, cy), btn_size);
-        let hud_r = Rect::from_center_size(pos2(top_r.left() - 12.0, cy), btn_size);
-        for (r, id_salt, icon, on, col, tip_on, tip_off) in [
-            (
-                hud_r,
-                "svc-hud",
-                Icon::MiniHud,
-                svc.hud,
-                p.accent,
-                "Shown in Mini-HUD · click to remove",
-                "Show in Mini-HUD",
-            ),
-            (
-                top_r,
-                "svc-top",
-                if svc.pinned { Icon::PinFilled } else { Icon::Pin },
-                svc.pinned,
-                p.modified,
-                "Pinned to top · click to unpin",
-                "Pin to top",
-            ),
-        ] {
-            let resp = ui.interact(r, ui.scope_id().with((id_salt, &svc.id)), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, 3.0, col.gamma_multiply(0.2));
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let alpha = if on || resp.hovered() { 1.0 } else { 0.35 };
-            widgets::paint_icon(ui.painter(), r.shrink(4.0), icon, if on { col } else { p.text_dim }.gamma_multiply(alpha));
-            if resp.on_hover_text(if on { tip_on } else { tip_off }).clicked() {
-                actions.push(if id_salt == "svc-hud" {
-                    ServicesAction::ToggleHud(svc.id.clone())
-                } else {
-                    ServicesAction::TogglePin(svc.id.clone())
-                });
-                handled_btn = true;
-            }
+        let resp = ui.interact(top_r, ui.scope_id().with(("svc-top", &svc.id)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(top_r, 3.0, p.modified.gamma_multiply(0.2));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let alpha = if svc.pinned || resp.hovered() { 1.0 } else { 0.35 };
+        widgets::paint_icon(
+            ui.painter(),
+            top_r.shrink(4.0),
+            if svc.pinned { Icon::PinFilled } else { Icon::Pin },
+            if svc.pinned { p.modified } else { p.text_dim }.gamma_multiply(alpha),
+        );
+        if resp
+            .on_hover_text(if svc.pinned {
+                "Pinned to top · click to unpin"
+            } else {
+                "Pin to top"
+            })
+            .clicked()
+        {
+            actions.push(ServicesAction::TogglePin(svc.id.clone()));
+            handled_btn = true;
         }
     } else {
         let mut rx = rect.right() - 10.0;
@@ -4400,15 +4408,6 @@ fn render_service_row(
                 p.modified,
             );
             rx -= 15.0;
-        }
-        if svc.hud {
-            widgets::paint_icon(
-                ui.painter(),
-                Rect::from_center_size(pos2(rx - 6.0, cy), vec2(12.0, 12.0)),
-                Icon::MiniHud,
-                p.accent,
-            );
-            rx -= 17.0;
         }
         if let Some(exp) = svc.expected_port {
             let pg = ui
@@ -4515,20 +4514,6 @@ fn render_service_row(
                     ui.close();
                 }
             });
-            if ui.button("Show Selected in Mini-HUD").clicked() {
-                actions.push(ServicesAction::SetServicesHud {
-                    ids: ids.clone(),
-                    hud: true,
-                });
-                ui.close();
-            }
-            if ui.button("Remove Selected from Mini-HUD").clicked() {
-                actions.push(ServicesAction::SetServicesHud {
-                    ids: ids.clone(),
-                    hud: false,
-                });
-                ui.close();
-            }
             if ui.button("Pin Selected to Top").clicked() {
                 actions.push(ServicesAction::SetServicesPinned {
                     ids: ids.clone(),
@@ -4619,13 +4604,6 @@ fn render_service_row(
                     }
                 }
             });
-            if ui
-                .button(if svc.hud { "Remove from Mini-HUD" } else { "Show in Mini-HUD" })
-                .clicked()
-            {
-                actions.push(ServicesAction::ToggleHud(svc.id.clone()));
-                ui.close();
-            }
             if ui
                 .button(if svc.pinned { "Unpin from Top" } else { "Pin to Top" })
                 .clicked()
@@ -6255,18 +6233,6 @@ fn render_run_console_workbench(
                                 if header_icon_btn(ui, Icon::Edit, "Edit service", p).clicked() {
                                     actions.push(ServicesAction::Edit(run.service_id.clone()));
                                 }
-                                if let Some(svc) = svc_opt {
-                                    let hud_tip = if svc.hud {
-                                        "Shown in Mini-HUD · click to remove"
-                                    } else {
-                                        "Show in Mini-HUD"
-                                    };
-                                    if header_toggle_icon_btn(ui, Icon::MiniHud, svc.hud, hud_tip, p)
-                                        .clicked()
-                                    {
-                                        actions.push(ServicesAction::ToggleHud(svc.id.clone()));
-                                    }
-                                }
                             });
                         });
 
@@ -7715,7 +7681,7 @@ mod tests {
         in_night_group.id = "s1".into();
         in_night_group.name = "build.bat".into();
         in_night_group.command = "build.bat".into();
-        in_night_group.group = "AI / NightPorts".into();
+        in_night_group.group = "AI / NightRun".into();
 
         let mut named_night_other_group = DevServiceConfig::default();
         named_night_other_group.id = "s2".into();
@@ -7732,5 +7698,38 @@ mod tests {
         state.view.search_groups_only = true;
         assert!(matches_service(&in_night_group, &manager, &snapshot, &state, "night"));
         assert!(!matches_service(&named_night_other_group, &manager, &snapshot, &state, "night"));
+    }
+
+    #[test]
+    fn groups_can_be_collapsed_and_expanded_while_search_filter_is_active() {
+        let mut state = ServicesUiState::default();
+        // Pre-collapse GroupA when no search is active.
+        assert!(state.toggle_group_collapsed("GroupA"));
+        assert!(!state.is_group_open("GroupA", false));
+        assert!(state.is_group_open("GroupB", false));
+
+        // When a search filter is active, groups default to open so matches are visible.
+        state.search = "bcd".into();
+        assert!(state.is_group_open("GroupA", true));
+        assert!(state.is_group_open("GroupB", true));
+
+        // Clicking a group while searching collapses it without mutating view.collapsed_groups.
+        assert!(!state.toggle_group_collapsed("GroupB"));
+        assert!(!state.is_group_open("GroupB", true));
+        assert!(state.is_group_open("GroupA", true));
+
+        // Collapse all & expand all work while searching.
+        assert!(!state.collapse_all_groups(["GroupA".into(), "GroupB".into()]));
+        assert!(!state.is_group_open("GroupA", true));
+        assert!(!state.is_group_open("GroupB", true));
+        assert!(!state.expand_all_groups());
+        assert!(state.is_group_open("GroupA", true));
+        assert!(state.is_group_open("GroupB", true));
+
+        // Clearing filters resets search_collapsed and restores the non-filtered state.
+        assert!(!state.toggle_group_collapsed("GroupB"));
+        state.clear_filters();
+        assert!(!state.is_group_open("GroupA", false));
+        assert!(state.is_group_open("GroupB", false));
     }
 }

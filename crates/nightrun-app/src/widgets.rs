@@ -62,6 +62,7 @@ pub enum Icon {
     Rocket,
     Layers,
     MiniHud,
+    Plug,
 }
 
 /// Map a configurable `ServiceIcon` to a vector `Icon`, or `None` for the default.
@@ -521,6 +522,25 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 1.0,
                 color,
             );
+        }
+        Icon::Plug => {
+            // Two prongs
+            line(&[(-1.8, -5.0), (-1.8, -1.8)]);
+            line(&[(1.8, -5.0), (1.8, -1.8)]);
+            // Shoulder + rounded plug body
+            line(&[(-3.8, -1.8), (3.8, -1.8)]);
+            painter.rect_filled(
+                Rect::from_min_max(at(-3.2, -1.8), at(3.2, 1.6)),
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 3,
+                    se: 3,
+                },
+                color,
+            );
+            // Cord stem
+            line(&[(0.0, 1.6), (0.0, 5.0)]);
         }
     }
 }

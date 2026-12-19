@@ -1,13 +1,12 @@
-//! Floating Mini-HUD mode (toggled from Settings or sidebar).
+//! Floating Mini-HUD mode (toggled from Settings or top bar).
 //!
-//! A *monitor first* widget: it shows what is running right now, not a launcher for
-//! everything that is configured.
-//! - Collapsed: a tiny 52x52 draggable badge (glows green while something runs; spins while starting).
-//! - Expanded (hover / click): a card listing running services (name, port, uptime, RAM),
-//!   plus any services the user pinned (dimmed, with a Start button when stopped).
-//! - "Choose" mode: tick the services that should always be listed in the HUD.
+//! A *monitor first* widget backed directly by the open service tabs (`ServiceManager::runs`):
+//! - Collapsed: draggable badge showing only currently active tabs (one circle per active tab,
+//!   with a small top-right plug icon when that process or its descendants listen on a port).
+//! - Expanded (hover / click): card listing all open tabs (running first, then crashed/stopped)
+//!   with Stop / Restart / Play / Close actions.
 //! - A clear "Full" button restores the main window.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
@@ -16,7 +15,7 @@ use egui::{
     StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 use nightrun_core::model::{DevServiceConfig, DevServiceState, PortSnapshot};
-use nightrun_core::services::ServiceManager;
+use nightrun_core::services::{ServiceManager, ServiceRun, find_live_port, find_owned_live_port};
 
 use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, TextSize};
@@ -41,7 +40,6 @@ pub struct MiniHudState {
     pub hover_left_at: Option<Instant>,
     pub last_applied_size: Option<[f32; 2]>,
     pub was_dragging: bool,
-    pub stopped_in_hud: HashSet<String>,
 }
 
 impl MiniHudState {
@@ -51,18 +49,19 @@ impl MiniHudState {
         self.hover_left_at = None;
         self.last_applied_size = Some(MINI_HUD_ICON_SIZE);
         self.was_dragging = false;
-        self.stopped_in_hud.clear();
     }
 }
 
 pub enum MiniHudAction {
     ExitMiniHud,
-    StartService(String),
-    StopService(String),
+    StartRun { run_id: u64, service_id: String },
+    StopRun(u64),
     StopAll,
-    RestartService(String),
-    /// Leave the HUD and show this service in the full window.
-    OpenService(String),
+    RestartRun { run_id: u64, service_id: String },
+    CloseRun(u64),
+    /// Leave the HUD and show this tab in the full window.
+    OpenRun { run_id: u64, service_id: String },
+    OpenBrowser(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,103 +72,66 @@ enum OverallStatus {
     Idle,
 }
 
-/// Everything a row needs to render, resolved once per frame.
-struct RowInfo<'a> {
-    svc: &'a DevServiceConfig,
+/// Everything a tab row needs to render, resolved once per frame.
+struct RowInfo {
+    run_id: u64,
+    service_id: String,
+    name: String,
     st: DevServiceState,
+    expected_port: Option<u16>,
+    owned_port: Option<u16>,
     port_live: bool,
+    live_port: Option<u16>,
     mem_mb: Option<f32>,
     uptime: Option<String>,
     exit_code: Option<i32>,
 }
 
-#[derive(Clone)]
-pub struct HudServiceStatus {
-    pub state: DevServiceState,
-    pub uptime_display: Option<String>,
-    pub exit_code: Option<i32>,
-}
-
-pub trait ServiceStatusLookup {
-    fn hud_state(&self, id: &str) -> DevServiceState;
-    fn hud_uptime_display(&self, id: &str) -> Option<String>;
-    fn hud_exit_code(&self, id: &str) -> Option<i32>;
-}
-
-impl ServiceStatusLookup for ServiceManager {
-    fn hud_state(&self, id: &str) -> DevServiceState {
-        self.state(id)
-    }
-
-    fn hud_uptime_display(&self, id: &str) -> Option<String> {
-        self.runtime(id).and_then(|r| r.uptime_display())
-    }
-
-    fn hud_exit_code(&self, id: &str) -> Option<i32> {
-        self.runtime(id).and_then(|r| r.exit_code)
-    }
-}
-
-impl ServiceStatusLookup for HashMap<String, HudServiceStatus> {
-    fn hud_state(&self, id: &str) -> DevServiceState {
-        self.get(id).map(|s| s.state).unwrap_or(DevServiceState::Stopped)
-    }
-
-    fn hud_uptime_display(&self, id: &str) -> Option<String> {
-        self.get(id).and_then(|s| s.uptime_display.clone())
-    }
-
-    fn hud_exit_code(&self, id: &str) -> Option<i32> {
-        self.get(id).and_then(|s| s.exit_code)
-    }
-}
-
-fn row_info<'a>(
-    svc: &'a DevServiceConfig,
+fn row_info(
+    run: &ServiceRun,
+    services: &[DevServiceConfig],
     snapshot: &PortSnapshot,
-    service_mgr: &impl ServiceStatusLookup,
-) -> RowInfo<'a> {
-    let st = service_mgr.hud_state(&svc.id);
-    let listening = svc.expected_port.and_then(|port| {
-        snapshot
-            .entries
-            .iter()
-            .find(|e| e.local_port == port && e.state.is_listening())
-    });
+) -> RowInfo {
+    let st = run.runtime.state;
+    let svc_opt = services.iter().find(|s| s.id == run.service_id);
+    let expected_port = svc_opt.and_then(|s| s.expected_port);
+    let owned_entry = find_owned_live_port(Some(&run.runtime), snapshot);
+    let live_entry = svc_opt
+        .and_then(|s| find_live_port(s, Some(&run.runtime), snapshot))
+        .or(owned_entry);
     RowInfo {
-        svc,
+        run_id: run.run_id,
+        service_id: run.service_id.clone(),
+        name: run.name.clone(),
         st,
-        port_live: listening.is_some(),
-        mem_mb: listening.map(|e| e.memory_mb).filter(|m| *m > 0.0),
+        expected_port,
+        owned_port: owned_entry.map(|e| e.local_port),
+        port_live: live_entry.is_some(),
+        live_port: live_entry.map(|e| e.local_port),
+        mem_mb: live_entry.map(|e| e.memory_mb).filter(|m| *m > 0.0),
         uptime: if st == DevServiceState::Running {
-            service_mgr.hud_uptime_display(&svc.id)
+            run.runtime.uptime_display()
         } else {
             None
         },
         exit_code: if st == DevServiceState::Crashed {
-            service_mgr.hud_exit_code(&svc.id)
+            run.runtime.exit_code
         } else {
             None
         },
     }
 }
 
-/// Services shown in the monitor: anything running/starting/failed, plus pinned ones.
-/// Active ones come first. Never pads the list with arbitrary stopped services.
-fn visible_services<'a>(
-    services: &'a [DevServiceConfig],
+/// All open tabs in the monitor, active ones first.
+fn visible_runs(
+    services: &[DevServiceConfig],
     snapshot: &PortSnapshot,
-    service_mgr: &impl ServiceStatusLookup,
-    stopped_in_hud: &HashSet<String>,
-) -> Vec<RowInfo<'a>> {
-    let mut rows: Vec<RowInfo<'a>> = services
+    service_mgr: &ServiceManager,
+) -> Vec<RowInfo> {
+    let mut rows: Vec<RowInfo> = service_mgr
+        .runs
         .iter()
-        .map(|s| row_info(s, snapshot, service_mgr))
-        .filter(|r| {
-            r.svc.hud
-                || r.st != DevServiceState::Stopped
-                || stopped_in_hud.contains(&r.svc.id)
-        })
+        .map(|run| row_info(run, services, snapshot))
         .collect();
     rows.sort_by_key(|r| match r.st {
         DevServiceState::Running | DevServiceState::Starting | DevServiceState::Restarting => 0,
@@ -179,16 +141,13 @@ fn visible_services<'a>(
     rows
 }
 
-fn compute_overall_status(
-    services: &[DevServiceConfig],
-    service_mgr: &impl ServiceStatusLookup,
-) -> (OverallStatus, usize) {
+fn compute_overall_status(service_mgr: &ServiceManager) -> (OverallStatus, usize) {
     let mut building = false;
     let mut crashed = false;
     let mut running_count = 0usize;
 
-    for svc in services {
-        match service_mgr.hud_state(&svc.id) {
+    for run in &service_mgr.runs {
+        match run.runtime.state {
             DevServiceState::Starting | DevServiceState::Restarting => building = true,
             DevServiceState::Crashed => crashed = true,
             DevServiceState::Running => running_count += 1,
@@ -208,10 +167,10 @@ fn compute_overall_status(
     (status, running_count)
 }
 
-fn summary_text(services: &[DevServiceConfig], service_mgr: &impl ServiceStatusLookup) -> String {
+fn summary_text(service_mgr: &ServiceManager) -> String {
     let (mut running, mut starting, mut failed) = (0, 0, 0);
-    for svc in services {
-        match service_mgr.hud_state(&svc.id) {
+    for run in &service_mgr.runs {
+        match run.runtime.state {
             DevServiceState::Running => running += 1,
             DevServiceState::Starting | DevServiceState::Restarting => starting += 1,
             DevServiceState::Crashed => failed += 1,
@@ -340,19 +299,61 @@ pub fn expanded_size(
     [MINI_HUD_EXPANDED_WIDTH, base + body + ports + 4.0]
 }
 
+const MAX_COLLAPSED_CIRCLES: usize = 6;
+const COLLAPSED_SLOT_W: f32 = 28.0;
+
+pub fn collapsed_size(active_count: usize) -> [f32; 2] {
+    if active_count <= 1 {
+        MINI_HUD_ICON_SIZE
+    } else {
+        let count = active_count.min(MAX_COLLAPSED_CIRCLES);
+        [10.0 + count as f32 * COLLAPSED_SLOT_W, MINI_HUD_ICON_SIZE[1]]
+    }
+}
+
+/// Paints a crisp miniature plug icon inside a top-right badge circle.
+fn paint_mini_plug(painter: &egui::Painter, c: Pos2, scale: f32, color: Color32) {
+    let s = scale;
+    let stroke = Stroke::new(1.1, color);
+    painter.line_segment(
+        [pos2(c.x - 1.6 * s, c.y - 4.5 * s), pos2(c.x - 1.6 * s, c.y - 1.5 * s)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(c.x + 1.6 * s, c.y - 4.5 * s), pos2(c.x + 1.6 * s, c.y - 1.5 * s)],
+        stroke,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(c.x - 2.8 * s, c.y - 1.5 * s),
+            pos2(c.x + 2.8 * s, c.y + 1.6 * s),
+        ),
+        1.0,
+        color,
+    );
+    painter.line_segment(
+        [pos2(c.x, c.y + 1.6 * s), pos2(c.x, c.y + 4.5 * s)],
+        stroke,
+    );
+}
+
 pub fn show(
     ui: &mut Ui,
     state: &mut MiniHudState,
     snapshot: &PortSnapshot,
     services: &[DevServiceConfig],
-    service_mgr: &impl ServiceStatusLookup,
+    service_mgr: &ServiceManager,
     pinned_ports: &HashSet<u16>,
     actions: &mut Vec<MiniHudAction>,
 ) {
     let p = Palette::of(ui);
     let ctx = ui.ctx().clone();
-    let (overall, running_count) = compute_overall_status(services, service_mgr);
-    let rows = visible_services(services, snapshot, service_mgr, &state.stopped_in_hud);
+    let (overall, _running_count) = compute_overall_status(service_mgr);
+    let rows = visible_runs(services, snapshot, service_mgr);
+    let active_rows: Vec<&RowInfo> = rows
+        .iter()
+        .filter(|r| r.st != DevServiceState::Stopped)
+        .collect();
 
     // Animate smoothly only while a service is building/starting.
     if overall == OverallStatus::Building {
@@ -364,8 +365,7 @@ pub fn show(
             ui,
             state,
             overall,
-            running_count,
-            services,
+            &active_rows,
             service_mgr,
             &p,
             &ctx,
@@ -377,7 +377,6 @@ pub fn show(
             state,
             overall,
             snapshot,
-            services,
             &rows,
             service_mgr,
             pinned_ports,
@@ -394,7 +393,7 @@ pub fn show(
             !pinned_ports.is_empty(),
         )
     } else {
-        MINI_HUD_ICON_SIZE
+        collapsed_size(active_rows.len())
     };
     if state.last_applied_size != Some(target) {
         state.last_applied_size = Some(target);
@@ -407,9 +406,8 @@ fn show_collapsed(
     ui: &mut Ui,
     state: &mut MiniHudState,
     overall: OverallStatus,
-    running_count: usize,
-    services: &[DevServiceConfig],
-    service_mgr: &impl ServiceStatusLookup,
+    items: &[&RowInfo],
+    service_mgr: &ServiceManager,
     p: &Palette,
     ctx: &egui::Context,
     actions: &mut Vec<MiniHudAction>,
@@ -455,53 +453,89 @@ fn show_collapsed(
             let painter = ui.painter();
             let t = ui.input(|i| i.time) as f32;
 
-            match overall {
-                OverallStatus::Building => {
-                    paint_spinner(painter, c, 10.5, 2.0, accent, t, 5.2);
-                    painter.circle_filled(c, 3.0, accent);
-                }
-                OverallStatus::Running => {
-                    painter.circle_filled(c, 9.5, accent.gamma_multiply(0.18));
-                    painter.circle_stroke(c, 9.5, Stroke::new(1.4, accent.gamma_multiply(0.55)));
-                    painter.circle_filled(c, 4.0, accent);
-                    if running_count > 1 {
-                        let badge_c = pos2(rect.right() - 8.0, rect.top() + 8.0);
-                        painter.circle_filled(badge_c, 5.5, accent);
-                        painter.text(
+            if items.is_empty() {
+                let glyph_rect = Rect::from_center_size(c, vec2(14.0, 14.0));
+                widgets::paint_icon(painter, glyph_rect, Icon::Play, p.text_dim);
+            } else {
+                let visible = items.len().min(MAX_COLLAPSED_CIRCLES);
+                let multi = visible > 1;
+                let ring_r = if multi { 8.2 } else { 9.5 };
+                let dot_r = if multi { 3.3 } else { 4.0 };
+                let badge_r = if multi { 4.7 } else { 5.5 };
+                let plug_scale = if multi { 0.54 } else { 0.65 };
+
+                for (idx, item) in items.iter().take(visible).enumerate() {
+                    let ic = if multi {
+                        pos2(
+                            rect.left() + 5.0 + COLLAPSED_SLOT_W * (idx as f32 + 0.5),
+                            c.y,
+                        )
+                    } else {
+                        c
+                    };
+                    let item_color = state_color(item.st, p);
+                    match item.st {
+                        DevServiceState::Starting | DevServiceState::Restarting => {
+                            paint_spinner(painter, ic, ring_r, 1.9, item_color, t, 5.2);
+                            painter.circle_filled(ic, dot_r * 0.75, item_color);
+                        }
+                        DevServiceState::Running => {
+                            painter.circle_filled(ic, ring_r, item_color.gamma_multiply(0.18));
+                            painter.circle_stroke(
+                                ic,
+                                ring_r,
+                                Stroke::new(1.4, item_color.gamma_multiply(0.55)),
+                            );
+                            painter.circle_filled(ic, dot_r, item_color);
+                        }
+                        DevServiceState::Crashed => {
+                            painter.circle_filled(ic, ring_r, item_color.gamma_multiply(0.18));
+                            painter.circle_stroke(ic, ring_r, Stroke::new(1.5, item_color));
+                            painter.text(
+                                ic,
+                                Align2::CENTER_CENTER,
+                                "!",
+                                semibold(if multi { 11.5 } else { 13.0 }),
+                                item_color,
+                            );
+                        }
+                        DevServiceState::Stopped => {}
+                    }
+
+                    if item.owned_port.is_some() {
+                        let badge_c = if multi {
+                            pos2(ic.x + ring_r * 0.82, ic.y - ring_r * 0.82)
+                        } else {
+                            pos2(rect.right() - 8.0, rect.top() + 8.0)
+                        };
+                        painter.circle_filled(badge_c, badge_r, item_color);
+                        paint_mini_plug(
+                            painter,
                             badge_c,
-                            Align2::CENTER_CENTER,
-                            format!("{running_count}"),
-                            semibold(8.0),
+                            plug_scale,
                             Color32::from_rgb(12, 16, 14),
                         );
                     }
                 }
-                OverallStatus::Crashed => {
-                    painter.circle_filled(c, 9.5, accent.gamma_multiply(0.18));
-                    painter.circle_stroke(c, 9.5, Stroke::new(1.5, accent));
-                    painter.text(c, Align2::CENTER_CENTER, "!", semibold(13.0), accent);
-                }
-                OverallStatus::Idle => {
-                    let glyph_rect = Rect::from_center_size(c, vec2(14.0, 14.0));
-                    widgets::paint_icon(painter, glyph_rect, Icon::Play, p.text_dim);
-                }
             }
 
-            let names: Vec<&str> = services
+            let lines: Vec<String> = items
                 .iter()
-                .filter(|s| service_mgr.hud_state(&s.id) != DevServiceState::Stopped)
-                .map(|s| s.name.as_str())
                 .take(6)
+                .map(|item| match item.owned_port {
+                    Some(port) => format!("{} · :{port}", item.name),
+                    None => item.name.clone(),
+                })
                 .collect();
-            let listing = if names.is_empty() {
+            let listing = if lines.is_empty() {
                 String::new()
             } else {
-                format!("\n{}", names.join("\n"))
+                format!("\n{}", lines.join("\n"))
             };
             resp.clone()
                 .on_hover_text(format!(
                     "NightRun · {}{listing}\n\nHover/click to expand · Drag to move · Right-click for Full UI",
-                    summary_text(services, service_mgr)
+                    summary_text(service_mgr)
                 ))
                 .pointer();
 
@@ -537,9 +571,8 @@ fn show_expanded(
     state: &mut MiniHudState,
     overall: OverallStatus,
     snapshot: &PortSnapshot,
-    services: &[DevServiceConfig],
     rows: &[RowInfo],
-    service_mgr: &impl ServiceStatusLookup,
+    service_mgr: &ServiceManager,
     pinned_ports: &HashSet<u16>,
     p: &Palette,
     ctx: &egui::Context,
@@ -638,11 +671,6 @@ fn show_expanded(
                         ICON_BTN,
                     );
                     if stop_all.clicked() {
-                        for r in rows {
-                            if r.st.is_active() {
-                                state.stopped_in_hud.insert(r.svc.id.clone());
-                            }
-                        }
                         actions.push(MiniHudAction::StopAll);
                     }
                     buttons_left = stop_rect.left();
@@ -682,7 +710,7 @@ fn show_expanded(
                 paint_trunc(
                     painter,
                     pos2(text_x, hrect.top() + 20.0),
-                    &summary_text(services, service_mgr),
+                    &summary_text(service_mgr),
                     FontId::proportional(TextSize::XS),
                     sub_color,
                     text_w,
@@ -712,28 +740,18 @@ fn show_expanded(
 
             // ---------------- Body ----------------
             if rows.is_empty() {
-                if services.is_empty() {
-                    empty_state(
-                        ui,
-                        p,
-                        "No dev services yet",
-                        "Add them in the full NightRun window.",
-                        None,
-                    );
-                } else {
-                    empty_state(
-                        ui,
-                        p,
-                        "Nothing running",
-                        "Started services show up here. Click the HUD icon next to a service in the full window to keep it listed.",
-                        None,
-                    );
-                }
+                empty_state(
+                    ui,
+                    p,
+                    "No open tabs",
+                    "Started services appear here as tabs.",
+                    None,
+                );
             } else {
                 let mut list = |ui: &mut Ui| {
                     ui.spacing_mut().item_spacing.y = ROW_GAP;
                     for info in rows {
-                        service_row(ui, info, t, p, &mut state.stopped_in_hud, actions);
+                        service_row(ui, info, t, p, actions);
                     }
                 };
                 if rows.len() > MAX_VISIBLE_ROWS {
@@ -754,27 +772,59 @@ fn show_expanded(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for port in ports.into_iter().take(6) {
-                        let live = snapshot
+                        let live_entry = snapshot
                             .entries
                             .iter()
-                            .any(|e| e.local_port == port && e.state.is_listening());
+                            .find(|e| e.local_port == port && e.state.is_listening());
+                        let live = live_entry.is_some();
+                        let url = live_entry
+                            .map(|e| e.browser_url())
+                            .unwrap_or_else(|| {
+                                let scheme = if matches!(port, 443 | 8443 | 9443) {
+                                    "https"
+                                } else {
+                                    "http"
+                                };
+                                format!("{scheme}://localhost:{port}")
+                            });
                         let (bg, fg) = if live {
                             (p.added.gamma_multiply(0.18), p.added)
                         } else {
                             (Color32::TRANSPARENT, p.text_dim.gamma_multiply(0.75))
                         };
-                        Frame::new()
+                        let margin = Margin::symmetric(5, 1);
+                        let mut frame = Frame::new()
                             .fill(bg)
                             .stroke(Stroke::new(1.0, p.border))
                             .corner_radius(Radius::SM)
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(":{port}"))
-                                        .font(FontId::monospace(TextSize::XS))
-                                        .color(fg),
-                                );
-                            });
+                            .inner_margin(margin)
+                            .begin(ui);
+                        frame.content_ui.label(
+                            RichText::new(format!(":{port}"))
+                                .font(FontId::monospace(TextSize::XS))
+                                .color(fg),
+                        );
+                        let resp = ui
+                            .interact(
+                                frame.content_ui.min_rect() + margin,
+                                ui.scope_id().with(("hud-pinned-port", port)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Open {url} in browser"));
+                        if resp.hovered() {
+                            frame.frame.stroke =
+                                Stroke::new(1.0, if live { p.added } else { p.accent });
+                            frame.frame.fill = if live {
+                                p.added.gamma_multiply(0.30)
+                            } else {
+                                p.accent.gamma_multiply(0.12)
+                            };
+                        }
+                        frame.end(ui);
+                        if resp.clicked() {
+                            actions.push(MiniHudAction::OpenBrowser(url));
+                        }
                     }
                 });
             }
@@ -845,7 +895,6 @@ fn service_row(
     info: &RowInfo,
     t: f32,
     p: &Palette,
-    stopped_in_hud: &mut HashSet<String>,
     actions: &mut Vec<MiniHudAction>,
 ) {
     let st = info.st;
@@ -856,11 +905,14 @@ fn service_row(
     // Created before the buttons so those stay on top and win their own clicks.
     let row_resp = ui.interact(
         rect,
-        ui.scope_id().with(("hud-row", &info.svc.id)),
+        ui.scope_id().with(("hud-row", info.run_id)),
         Sense::click(),
     );
     if row_resp.clicked() {
-        actions.push(MiniHudAction::OpenService(info.svc.id.clone()));
+        actions.push(MiniHudAction::OpenRun {
+            run_id: info.run_id,
+            service_id: info.service_id.clone(),
+        });
     }
     let hovered = row_resp.hovered();
     if hovered {
@@ -889,7 +941,11 @@ fn service_row(
     paint_state_dot(painter, pos2(rect.left() + 20.0, rect.center().y), st, sc, t, 5.5);
 
     // Right-side action buttons (computed first so text can avoid them).
-    let n_btns = if st == DevServiceState::Running { 2 } else { 1 };
+    let n_btns = if st == DevServiceState::Running || !st.is_active() {
+        2
+    } else {
+        1
+    };
     let btns_w = n_btns as f32 * (ICON_BTN + 2.0) + 6.0;
     let mut bx = rect.right() - 6.0 - ICON_BTN / 2.0;
     let btn_cy = rect.center().y;
@@ -902,15 +958,24 @@ fn service_row(
     };
     if st.is_active() {
         if button(ui, Icon::Stop, "Stop") {
-            stopped_in_hud.insert(info.svc.id.clone());
-            actions.push(MiniHudAction::StopService(info.svc.id.clone()));
+            actions.push(MiniHudAction::StopRun(info.run_id));
         }
         if st == DevServiceState::Running && button(ui, Icon::Restart, "Restart") {
-            actions.push(MiniHudAction::RestartService(info.svc.id.clone()));
+            actions.push(MiniHudAction::RestartRun {
+                run_id: info.run_id,
+                service_id: info.service_id.clone(),
+            });
         }
-    } else if button(ui, Icon::Play, "Play") {
-        stopped_in_hud.remove(&info.svc.id);
-        actions.push(MiniHudAction::StartService(info.svc.id.clone()));
+    } else {
+        if button(ui, Icon::Close, "Close tab") {
+            actions.push(MiniHudAction::CloseRun(info.run_id));
+        }
+        if button(ui, Icon::Play, "Play") {
+            actions.push(MiniHudAction::StartRun {
+                run_id: info.run_id,
+                service_id: info.service_id.clone(),
+            });
+        }
     }
 
     // Name + detail line.
@@ -925,16 +990,17 @@ fn service_row(
     paint_trunc(
         painter,
         pos2(text_x, rect.top() + 7.0),
-        &info.svc.name,
+        &info.name,
         semibold(TextSize::MD),
         name_color,
         text_w,
     );
 
-    let port = info.svc.expected_port;
+    let port = info.live_port.or(info.expected_port);
     let (detail, detail_color) = match st {
         DevServiceState::Running => {
             let mut parts: Vec<String> = Vec::new();
+            let waiting_port = info.expected_port.is_some() && !info.port_live;
             if let Some(port) = port {
                 parts.push(if info.port_live {
                     format!(":{port}")
@@ -950,6 +1016,8 @@ fn service_row(
             }
             if parts.is_empty() {
                 ("Running".to_string(), p.text_dim)
+            } else if waiting_port {
+                (parts.join(" · "), p.modified)
             } else {
                 (parts.join(" · "), p.text_dim)
             }

@@ -1,30 +1,109 @@
 # NightRun
 
-A blazingly fast, native Windows desktop **Developer Process & Port Manager** built with Rust and `egui`/`eframe` in the visual style of NightDB.
+**A totally vibe coded, blazingly fast™ port and dev-service manager written in Rust.** 🌙🦀
+
+A native desktop GUI for Windows, built with [egui](https://github.com/emilk/egui). No Electron, no web view, just the Windows APIs and a lot of prompting.
+
+![NightRun in light and dark theme](docs/screenshot.png)
 
 ## Features
 
-- **Real-time Windows Port & Process Scanner** — Uses native Windows IP Helper API (`GetExtendedTcpTable` / `GetExtendedUdpTable` for IPv4 & IPv6), Toolhelp32, `QueryFullProcessImageNameW`, `K32GetProcessMemoryInfo`, `NtQueryInformationProcess`, and PEB inspection for PID, PPID, exe path, full command line, CWD, CPU%, RAM MB, start time, user, and elevation/system classification.
-- **Virtualized Ports Table** — Instant multi-column sorting, search bar (matches port, `:port`, process name, PID, command line, CWD, project hint, protocol, state), and quick filter chips (`Dev Only`, `Listening`, `Pinned`, `All / TCP / UDP`). Newly appeared ports are highlighted briefly.
-- **One-Click Actions & Safety** — Kill Process / Kill Process Tree with safety confirmation dialogs for system/elevated processes, Open in Browser, Copy URL/PID/Command Line/Exe Path, Open Folder in Explorer, Open Terminal in CWD, Pin/Unpin favorites, and Save as Dev Service.
-- **Process Inspector Panel** — Live CPU% & RAM MB sparklines, uptime, threads, user/elevation badges, exe/CWD/command line with copy buttons, interactive parent/child process tree, and all ports owned by the selected PID.
-- **Dev Services Manager** — Define named local dev commands with expected port, working dir, group color, and auto-restart. Start/Stop/Restart individually or all at once, stream live stdout/stderr logs in a searchable console viewer, and automatically link running services to their live listening ports.
-- **Theme System & Open VSX Store** — Full Light / Dark / System mode, VS Code JSONC theme import, built-in `Ctrl+K Ctrl+T` live-preview Theme Picker, and live Open VSX Marketplace search & install.
-- **Command Palette & Quick Jump** — `Ctrl+K` / `Ctrl+Shift+P` / `F1` Command Palette, `Ctrl+P` Quick Jump to ports/processes/services, UI Zoom (`Ctrl+=`/`Ctrl+-`/`Ctrl+0`), Compact Density, and CSV/JSON export.
+**Ports and processes**
+- Live scan of every listening and connected TCP / UDP port, IPv4 and IPv6, through the native Windows IP Helper API
+- Per process: PID, parent, exe path, full command line, working directory, CPU, RAM, start time, user and elevation
+- Virtualized table with multi-column sorting, fuzzy search (port, `:port`, name, PID, command line, folder, project, protocol, state) and filter chips (`Dev only`, `Listening`, `Pinned`, `TCP` / `UDP`)
+- Newly opened ports are highlighted for a moment, so you see what your last command started
+- Pin favorites, export to CSV or JSON
 
-## Build & Run
+**Actions**
+- Kill a process or a whole process tree, with a confirmation for system and elevated processes
+- Open in browser, open the folder in Explorer, open a terminal in its working directory
+- Copy URL, PID, command line or exe path
+- Save any running process as a dev service in one click
 
-```bat
-.\build.bat          :: bumps patch version and outputs dist\NightRun.exe
-.\build_no_bump.bat  :: builds without bumping version
+**Process inspector and explorer**
+- Live CPU and RAM sparklines, uptime, threads, and every port the process owns
+- Interactive parent / child process tree
+- Process Explorer style dialog to browse, filter and terminate processes
+
+**Dev services**
+- Named local commands with expected port, working directory, color, group and auto-restart
+- Start, stop and restart one, a group or everything at once
+- Live stdout / stderr in a searchable console, and an embedded interactive terminal (ConPTY)
+- Services are linked to the ports they actually listen on
+- Bulk import: scan folders for `.bat`, `.cmd`, `.ps1`, `package.json` scripts, Cargo binaries and Docker Compose files, with suggested names, ports and groups
+
+**RAM overview**
+- Treemap and ranked list of the biggest memory consumers, grouped by project or by process
+
+**Mini-HUD**
+- Small always-on-top overlay with your services and their state
+- Switches on automatically when NightRun is minimized or in the background
+- Global hotkey (default `Ctrl+Alt+P`) brings the main window back from anywhere
+
+**Quality of life**
+- Light, dark and system theme, **compatible with VS Code themes** (browse and install themes directly from Open VSX)
+- Command palette (`Ctrl+K`, `Ctrl+Shift+P` or `F1`), quick jump to any port, process or service (`Ctrl+P`)
+- UI zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`) and compact density
+
+## Requirements
+
+- Windows (for macOS and Linux see [below](#macos-and-linux))
+- [Rust](https://rustup.rs) (edition 2024), to build it
+
+## Build
+
+```powershell
+git clone https://github.com/JanBN/NightRun.git
 ```
 
-Run tests:
+```powershell
+cd NightRun
+```
+
+```powershell
+.\build.bat nobump
+```
+
+The result is `dist\NightRun.exe`, a single executable you can put anywhere.
+
+Or use Cargo directly:
+
+```powershell
+cargo run --release -p nightrun-app
+```
+
+### macOS and Linux
+
+> **Not supported yet.** NightRun is developed and tested on Windows only. The port scanner, process inspection, hotkey and terminal call Windows APIs directly. The UI toolkit (`eframe` / `egui`) is cross-platform, so a port would have to replace those parts.
+
+### Versioning
+
+The version lives in one place, `version` in the root `Cargo.toml`. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+| Command | Version change |
+| --- | --- |
+| `build.bat` | patch: 0.1.5 → 0.1.6 |
+| `build.bat minor` | minor: 0.1.5 → 0.2.0 |
+| `build.bat major` | major: 0.1.5 → 1.0.0 |
+| `build.bat nobump` | none |
+
+A failed build leaves the version unchanged. To release, update the changelog, commit, and tag the commit `vX.Y.Z`.
+
+### Tests
 
 ```powershell
 cargo test
 ```
 
-## Configuration
+## Where settings live
 
-Settings, saved dev services, pinned ports, and installed VS Code themes live under `%APPDATA%\NightRun`. Set `NIGHTRUN_CONFIG_DIR` to override the directory (e.g., for portable usage or tests).
+Settings, saved dev services, pinned ports and installed themes are stored in `%APPDATA%\NightRun`. Set `NIGHTRUN_CONFIG_DIR` to use a different folder, for example for a portable setup.
+
+## Disclaimer
+
+This project is vibe coded. It can kill processes and run commands on your machine, so double-check before you terminate something you do not recognize.
+
+## License
+
+[MIT](LICENSE)

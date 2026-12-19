@@ -115,9 +115,10 @@ impl NightRunApp {
             self.apply_mini_hud_viewport(&ctx);
         }
 
-        let ports_active = !self.settings.mini_hud_mode
-            && !self.theme_browser.open
-            && self.is_ports_visible();
+        let ports_active = !self.theme_browser.open
+            && (self.settings.mini_hud_mode
+                || self.auto_hud.is_visible()
+                || self.is_ports_visible());
         self.set_ports_timer_active(ports_active);
 
         if self.settings.mini_hud_mode {
@@ -947,22 +948,6 @@ impl NightRunApp {
                             self.toast(false, "Duplicated service.");
                         }
                     }
-                }
-                ServicesAction::ToggleHud(id) => {
-                    if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
-                        svc.hud = !svc.hud;
-                        let _ = config::save_services(&self.services);
-                    }
-                }
-                ServicesAction::SetServicesHud { ids, hud } => {
-                    let id_set: std::collections::HashSet<&str> =
-                        ids.iter().map(|s| s.as_str()).collect();
-                    for svc in &mut self.services {
-                        if id_set.contains(svc.id.as_str()) {
-                            svc.hud = hud;
-                        }
-                    }
-                    let _ = config::save_services(&self.services);
                 }
                 ServicesAction::TogglePin(id) => {
                     if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
@@ -2222,9 +2207,11 @@ impl NightRunApp {
                     services,
                     pinned_ports,
                     service_mgr,
+                    scan_tx,
                     ..
                 } = &mut *s;
 
+                let mut burst_dur: Option<std::time::Duration> = None;
                 if let Some(mgr_arc) = service_mgr.as_ref()
                     && let Ok(mut mgr) = mgr_arc.lock()
                 {
@@ -2246,35 +2233,38 @@ impl NightRunApp {
 
                     for act in &local_actions {
                         match act {
-                            MiniHudAction::StartService(id) => {
-                                if let Some(cfg) = services.iter().find(|c| c.id == *id) {
-                                    let _ = mgr.start_or_reuse_run(cfg, snapshot);
+                            MiniHudAction::StartRun { run_id, service_id } => {
+                                if let Some(cfg) = services.iter().find(|c| c.id == *service_id) {
+                                    let _ = mgr.restart_run(*run_id, cfg, snapshot);
+                                    burst_dur = Some(std::time::Duration::from_secs(12));
                                     acted = true;
                                 }
                             }
-                            MiniHudAction::StopService(id) => {
-                                mgr.stop(id, snapshot);
+                            MiniHudAction::StopRun(run_id) => {
+                                mgr.stop_run(*run_id, snapshot);
+                                burst_dur.get_or_insert(std::time::Duration::from_millis(1200));
                                 acted = true;
                             }
                             MiniHudAction::StopAll => {
-                                let active_ids: Vec<String> = mgr
-                                    .runs
-                                    .iter()
-                                    .filter(|r| r.is_active())
-                                    .map(|r| r.service_id.clone())
-                                    .collect();
-                                for id in active_ids {
-                                    mgr.stop(&id, snapshot);
-                                }
+                                mgr.stop_all(snapshot);
+                                burst_dur.get_or_insert(std::time::Duration::from_millis(1200));
                                 acted = true;
                             }
-                            MiniHudAction::RestartService(id) => {
-                                if let Some(cfg) = services.iter().find(|c| c.id == *id) {
-                                    let _ = mgr.restart_latest_run(cfg, snapshot);
+                            MiniHudAction::RestartRun { run_id, service_id } => {
+                                if let Some(cfg) = services.iter().find(|c| c.id == *service_id) {
+                                    let _ = mgr.restart_run(*run_id, cfg, snapshot);
+                                    burst_dur = Some(std::time::Duration::from_secs(12));
                                     acted = true;
                                 }
                             }
-                            MiniHudAction::ExitMiniHud | MiniHudAction::OpenService(_) => {}
+                            MiniHudAction::CloseRun(run_id) => {
+                                mgr.close_run(*run_id, snapshot);
+                                acted = true;
+                            }
+                            MiniHudAction::OpenBrowser(url) => {
+                                hud_ctx.open_url(egui::OpenUrl::new_tab(url));
+                            }
+                            MiniHudAction::ExitMiniHud | MiniHudAction::OpenRun { .. } => {}
                         }
                     }
 
@@ -2285,6 +2275,10 @@ impl NightRunApp {
                     running_count = mgr.running_count();
                 }
 
+                if let (Some(dur), Some(tx)) = (burst_dur, scan_tx.as_ref()) {
+                    let _ = tx.send(crate::ScanCmd::Burst(dur));
+                }
+
                 s.running_count = running_count;
 
                 let mut should_restore_root = false;
@@ -2293,9 +2287,10 @@ impl NightRunApp {
                         MiniHudAction::ExitMiniHud => {
                             should_restore_root = true;
                         }
-                        MiniHudAction::OpenService(id) => {
+                        MiniHudAction::OpenRun { run_id, service_id } => {
                             should_restore_root = true;
-                            s.pending_actions.push(MiniHudAction::OpenService(id));
+                            s.pending_actions
+                                .push(MiniHudAction::OpenRun { run_id, service_id });
                         }
                         _ => {}
                     }
@@ -2351,19 +2346,24 @@ impl NightRunApp {
                         self.apply_mini_hud_viewport(ctx);
                     }
                 }
-                MiniHudAction::StartService(id) => {
-                    if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
-                        let res = self.service_mgr.lock().unwrap().start_or_reuse_run(&cfg, &self.snapshot);
+                MiniHudAction::StartRun { run_id, service_id } => {
+                    if let Some(cfg) = self.services.iter().find(|s| s.id == service_id).cloned() {
+                        let res = self
+                            .service_mgr
+                            .lock()
+                            .unwrap()
+                            .restart_run(run_id, &cfg, &self.snapshot);
                         match res {
-                            Ok(run_id) => {
+                            Ok(()) => {
                                 self.services_ui.active_run_id = Some(run_id);
+                                self.trigger_scan_burst(Duration::from_secs(12));
                                 self.toast(false, format!("Started '{}'.", cfg.name));
                             }
                             Err(e) => self.toast(true, e),
                         }
                     }
                 }
-                MiniHudAction::OpenService(id) => {
+                MiniHudAction::OpenRun { run_id, service_id } => {
                     if is_auto_hud {
                         self.auto_hud.restore_root_window();
                         ctx.send_viewport_cmd_to(
@@ -2382,34 +2382,45 @@ impl NightRunApp {
                     self.active_view = ActiveView::Services;
                     self.services_ui.ports_tab_active = false;
                     self.services_ui.ram_tab_active = false;
-                    self.services_ui.selected_id = Some(id);
+                    self.services_ui.selected_id = Some(service_id);
+                    self.services_ui.active_run_id = Some(run_id);
                 }
-                MiniHudAction::StopService(id) => {
-                    self.service_mgr.lock().unwrap().stop(&id, &self.snapshot);
+                MiniHudAction::StopRun(run_id) => {
+                    self.service_mgr
+                        .lock()
+                        .unwrap()
+                        .stop_run(run_id, &self.snapshot);
+                    self.trigger_scan_burst(Duration::from_millis(1200));
                 }
                 MiniHudAction::StopAll => {
-                    let mut mgr = self.service_mgr.lock().unwrap();
-                    let active_ids: Vec<String> = mgr
-                        .runs
-                        .iter()
-                        .filter(|r| r.is_active())
-                        .map(|r| r.service_id.clone())
-                        .collect();
-                    for id in active_ids {
-                        mgr.stop(&id, &self.snapshot);
-                    }
+                    self.service_mgr.lock().unwrap().stop_all(&self.snapshot);
+                    self.trigger_scan_burst(Duration::from_millis(1200));
                 }
-                MiniHudAction::RestartService(id) => {
-                    if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
-                        let res = self.service_mgr.lock().unwrap().restart_latest_run(&cfg, &self.snapshot);
+                MiniHudAction::RestartRun { run_id, service_id } => {
+                    if let Some(cfg) = self.services.iter().find(|s| s.id == service_id).cloned() {
+                        let res = self
+                            .service_mgr
+                            .lock()
+                            .unwrap()
+                            .restart_run(run_id, &cfg, &self.snapshot);
                         match res {
-                            Ok(run_id) => {
+                            Ok(()) => {
                                 self.services_ui.active_run_id = Some(run_id);
+                                self.trigger_scan_burst(Duration::from_secs(12));
                                 self.toast(false, format!("Restarted '{}'.", cfg.name));
                             }
                             Err(e) => self.toast(true, e),
                         }
                     }
+                }
+                MiniHudAction::CloseRun(run_id) => {
+                    self.service_mgr
+                        .lock()
+                        .unwrap()
+                        .close_run(run_id, &self.snapshot);
+                }
+                MiniHudAction::OpenBrowser(url) => {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
             }
         }
