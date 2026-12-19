@@ -4,12 +4,15 @@ mod command_palette;
 mod dialogs;
 mod fonts;
 mod history_view;
+mod hotkey;
 mod import_dialog;
 mod inspector;
 mod markdown;
+mod mini_hud;
 mod open_vsx;
 mod ports_view;
 mod quick_open;
+mod ram_view;
 mod services_view;
 mod settings;
 mod shell;
@@ -37,8 +40,10 @@ use nightports_core::services::ServiceManager;
 
 use crate::command_palette::CommandPalette;
 use crate::dialogs::{ConfirmKillDialog, GroupDialog, ServiceDialog};
+use crate::hotkey::GlobalHotkeyManager;
 use crate::import_dialog::ImportDialog;
 use crate::quick_open::QuickOpen;
+use crate::ram_view::RamUiState;
 use crate::services_view::ServicesUiState;
 use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
 use crate::theme_picker::ThemePicker;
@@ -53,6 +58,7 @@ pub enum ActiveView {
     Ports,
     Services,
     History,
+    Ram,
 }
 
 enum ScanCmd {
@@ -83,6 +89,10 @@ pub struct NightPortsApp {
     pub port_history: Vec<PortChangeEvent>,
     pub history_filter: String,
     pub history_dev_only: bool,
+    pub ram_ui: RamUiState,
+    pub hotkey_mgr: GlobalHotkeyManager,
+    pub saved_full_window_size: Option<[f32; 2]>,
+    pub mini_hud_applied: bool,
     pub services: Vec<DevServiceConfig>,
     pub service_mgr: ServiceManager,
     pub services_ui: ServicesUiState,
@@ -143,6 +153,14 @@ impl NightPortsApp {
 
         let services = config::load_services();
         let services_view_cfg = config::load_services_view();
+        let mut hotkey_mgr = GlobalHotkeyManager::new();
+        let _ = hotkey_mgr.apply(
+            ctx,
+            settings.global_hotkey_enabled,
+            &settings.global_hotkey,
+        );
+        let saved_full_window_size = settings.window_size;
+        let mini_hud_start = settings.mini_hud_mode;
 
         Self {
             ctx: ctx.clone(),
@@ -166,6 +184,10 @@ impl NightPortsApp {
             port_history: Vec::new(),
             history_filter: String::new(),
             history_dev_only: false,
+            ram_ui: RamUiState::default(),
+            hotkey_mgr,
+            saved_full_window_size,
+            mini_hud_applied: !mini_hud_start,
             services,
             service_mgr: ServiceManager::new(),
             services_ui: ServicesUiState::with_view(services_view_cfg),
@@ -220,6 +242,42 @@ impl NightPortsApp {
         }
 
         self.service_mgr.poll(&self.services);
+
+        if self.hotkey_mgr.poll_triggered() {
+            _ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            _ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    pub fn apply_mini_hud_viewport(&mut self, ctx: &egui::Context) {
+        if self.settings.mini_hud_mode {
+            if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+                if rect.width() > 450.0 {
+                    self.saved_full_window_size = Some([rect.width(), rect.height()]);
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                mini_hud::MINI_HUD_SIZE[0],
+                mini_hud::MINI_HUD_SIZE[1],
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if self.settings.mini_hud_always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            let [w, h] = self.saved_full_window_size.unwrap_or([1280.0, 800.0]);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        }
+        self.mini_hud_applied = true;
     }
 
     pub fn trigger_scan(&self) {

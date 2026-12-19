@@ -20,8 +20,10 @@ use crate::fonts::semibold;
 use crate::history_view;
 use crate::import_dialog::{self, ImportDialog, ImportDialogResult};
 use crate::inspector::{self, InspectorAction};
+use crate::mini_hud::{self, MiniHudAction};
 use crate::ports_view::{self, PortsAction};
 use crate::quick_open::{self, QuickOpen, QuickPick};
+use crate::ram_view::{self, RamAction};
 use crate::services_view::{self, ServicesAction};
 use crate::settings::{apply_current_theme, render_settings_modal};
 use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode};
@@ -72,6 +74,54 @@ impl NightPortsApp {
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
+        if !self.mini_hud_applied {
+            self.apply_mini_hud_viewport(&ctx);
+        }
+
+        if self.settings.mini_hud_mode {
+            let mut hud_actions = Vec::new();
+            mini_hud::show(
+                ui,
+                &self.snapshot,
+                &self.services,
+                &self.service_mgr,
+                &self.filter.pinned_ports,
+                &mut hud_actions,
+            );
+            for act in hud_actions {
+                match act {
+                    MiniHudAction::ExitMiniHud => {
+                        self.settings.mini_hud_mode = false;
+                        self.settings.save();
+                        self.apply_mini_hud_viewport(&ctx);
+                    }
+                    MiniHudAction::StartService(id) => {
+                        if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
+                            match self.service_mgr.start(&cfg) {
+                                Ok(_) => self.toast(false, format!("Started '{}'.", cfg.name)),
+                                Err(e) => self.toast(true, e),
+                            }
+                        }
+                    }
+                    MiniHudAction::StopService(id) => {
+                        self.service_mgr.stop(&id, &self.snapshot);
+                    }
+                    MiniHudAction::RestartService(id) => {
+                        if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
+                            match self.service_mgr.restart(&cfg, &self.snapshot) {
+                                Ok(_) => self.toast(false, format!("Restarted '{}'.", cfg.name)),
+                                Err(e) => self.toast(true, e),
+                            }
+                        }
+                    }
+                }
+            }
+            if self.service_mgr.running_count() > 0 {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            return;
+        }
+
         self.handle_wheel_zoom(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_os_file_drops(&ctx);
@@ -209,6 +259,35 @@ impl NightPortsApp {
                                 self.toast(false, "Cleared session port history.");
                             }
                         }
+                        ActiveView::Ram => {
+                            let mut ram_actions = Vec::new();
+                            ram_view::show(
+                                ui,
+                                &self.snapshot,
+                                &self.services,
+                                &mut self.ram_ui,
+                                &mut ram_actions,
+                            );
+                            for act in ram_actions {
+                                match act {
+                                    RamAction::SelectPid(pid) => {
+                                        if let Some(entry) =
+                                            self.snapshot.entries.iter().find(|e| e.pid == pid)
+                                        {
+                                            self.selected_key = Some(entry.key());
+                                            self.open_ports_tab();
+                                        }
+                                    }
+                                    RamAction::KillPid(pid) => {
+                                        if let Some(entry) =
+                                            self.snapshot.entries.iter().find(|e| e.pid == pid).cloned()
+                                        {
+                                            self.request_kill(entry, false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -262,6 +341,7 @@ impl NightPortsApp {
                         }
                     }
                     ActiveView::History => "History".to_string(),
+                    ActiveView::Ram => "RAM Usage".to_string(),
                 }
             };
             ui.label(
@@ -363,6 +443,7 @@ impl NightPortsApp {
                 ),
                 (ActiveView::Ports, Icon::Network, "Ports Table in Tab (Ctrl+2)"),
                 (ActiveView::History, Icon::History, "Session History in Tab (Ctrl+3)"),
+                (ActiveView::Ram, Icon::Cpu, "RAM Usage Treemap (Ctrl+4)"),
             ];
             for (view, icon, tip) in items {
                 let active = if self.theme_browser.open {
@@ -376,6 +457,7 @@ impl NightPortsApp {
                                 && !self.is_history_visible()
                         }
                         ActiveView::History => self.is_history_visible(),
+                        ActiveView::Ram => self.active_view == ActiveView::Ram,
                     }
                 };
                 let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
@@ -411,6 +493,9 @@ impl NightPortsApp {
                         }
                         ActiveView::History => {
                             self.open_history_tab();
+                        }
+                        ActiveView::Ram => {
+                            self.active_view = ActiveView::Ram;
                         }
                     }
                     if self.theme_browser.open {
@@ -625,7 +710,7 @@ impl NightPortsApp {
             return;
         }
 
-        let (refresh, focus_f, toggle_insp, v1, v2, v3) = ctx.input_mut(|i| {
+        let (refresh, focus_f, toggle_insp, v1, v2, v3, v4) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::CTRL, Key::R),
                 i.consume_key(Modifiers::CTRL, Key::F),
@@ -633,6 +718,7 @@ impl NightPortsApp {
                 i.consume_key(Modifiers::CTRL, Key::Num1),
                 i.consume_key(Modifiers::CTRL, Key::Num2),
                 i.consume_key(Modifiers::CTRL, Key::Num3),
+                i.consume_key(Modifiers::CTRL, Key::Num4),
             )
         });
         if refresh {
@@ -656,6 +742,9 @@ impl NightPortsApp {
         }
         if v3 {
             self.open_history_tab();
+        }
+        if v4 {
+            self.active_view = ActiveView::Ram;
         }
 
         // Table keyboard navigation (when search input doesn't own focus)
@@ -1535,19 +1624,36 @@ impl NightPortsApp {
         }
 
         // Settings modal
-        let mut open_store = false;
-        let mut open_picker = false;
-        render_settings_modal(
+        let fx = render_settings_modal(
             ctx,
             &mut self.settings_modal,
             &mut self.settings,
-            &mut open_store,
-            &mut open_picker,
+            self.hotkey_mgr.last_error.as_deref(),
+            self.hotkey_mgr.active_shortcut(),
         );
-        if open_store {
+        if fx.hotkey_changed {
+            match self.hotkey_mgr.apply(
+                ctx,
+                self.settings.global_hotkey_enabled,
+                &self.settings.global_hotkey,
+            ) {
+                Ok(()) => {
+                    if let Some(active) = self.hotkey_mgr.active_shortcut() {
+                        self.toast(false, format!("Global hotkey registered: {active}"));
+                    } else {
+                        self.toast(false, "Global hotkey disabled.");
+                    }
+                }
+                Err(e) => self.toast(true, e),
+            }
+        }
+        if fx.mini_hud_changed {
+            self.apply_mini_hud_viewport(ctx);
+        }
+        if fx.open_themes_store {
             self.theme_browser.open = true;
         }
-        if open_picker {
+        if fx.open_theme_picker {
             let active_id = match ctx.theme() {
                 egui::Theme::Dark => self.settings.dark_theme_id.clone(),
                 egui::Theme::Light => self.settings.light_theme_id.clone(),
@@ -1780,6 +1886,9 @@ impl NightPortsApp {
     }
 
     fn capture_window_geometry(&mut self, ctx: &egui::Context) {
+        if self.settings.mini_hud_mode {
+            return;
+        }
         let (max, size, pos) = ctx.input(|i| {
             let vp = i.viewport();
             (

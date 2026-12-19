@@ -24,6 +24,10 @@ pub struct AppSettings {
     pub default_listening_only: bool,
     pub confirm_kill_non_system: bool,
     pub show_inspector: bool,
+    pub global_hotkey_enabled: bool,
+    pub global_hotkey: String,
+    pub mini_hud_mode: bool,
+    pub mini_hud_always_on_top: bool,
     pub pinned_ports: HashSet<u16>,
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
@@ -47,6 +51,10 @@ impl Default for AppSettings {
             default_listening_only: true,
             confirm_kill_non_system: true,
             show_inspector: true,
+            global_hotkey_enabled: true,
+            global_hotkey: "Ctrl+Alt+P".to_string(),
+            mini_hud_mode: false,
+            mini_hud_always_on_top: true,
             pinned_ports,
             window_size: None,
             window_pos: None,
@@ -89,6 +97,25 @@ impl AppSettings {
 #[derive(Default)]
 pub struct SettingsModal {
     pub open: bool,
+    pub recording_hotkey: bool,
+}
+
+pub struct SettingsEffects {
+    pub open_themes_store: bool,
+    pub open_theme_picker: bool,
+    pub hotkey_changed: bool,
+    pub mini_hud_changed: bool,
+}
+
+impl Default for SettingsEffects {
+    fn default() -> Self {
+        Self {
+            open_themes_store: false,
+            open_theme_picker: false,
+            hotkey_changed: false,
+            mini_hud_changed: false,
+        }
+    }
 }
 
 pub fn apply_current_theme(ctx: &egui::Context, settings: &AppSettings) {
@@ -109,16 +136,62 @@ pub fn render_settings_modal(
     ctx: &egui::Context,
     modal: &mut SettingsModal,
     settings: &mut AppSettings,
-    open_themes_store: &mut bool,
-    open_theme_picker: &mut bool,
-) {
+    hotkey_error: Option<&str>,
+    hotkey_active: Option<&str>,
+) -> SettingsEffects {
+    let mut effects = SettingsEffects::default();
     if !modal.open {
-        return;
+        modal.recording_hotkey = false;
+        return effects;
     }
 
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if modal.recording_hotkey {
+        let mut captured: Option<String> = None;
+        let mut cancel = false;
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                cancel = true;
+                return;
+            }
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if let Some(key_lbl) = crate::hotkey::egui_key_to_label(*key) {
+                        let mut parts: Vec<&str> = Vec::new();
+                        if modifiers.ctrl || modifiers.command {
+                            parts.push("Ctrl");
+                        }
+                        if modifiers.alt {
+                            parts.push("Alt");
+                        }
+                        if modifiers.shift {
+                            parts.push("Shift");
+                        }
+                        parts.push(key_lbl);
+                        captured = Some(parts.join("+"));
+                        break;
+                    }
+                }
+            }
+        });
+        if cancel {
+            modal.recording_hotkey = false;
+        } else if let Some(combo) = captured {
+            settings.global_hotkey = combo;
+            settings.global_hotkey_enabled = true;
+            settings.save();
+            effects.hotkey_changed = true;
+            modal.recording_hotkey = false;
+        }
+    } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         modal.open = false;
-        return;
+        return effects;
     }
 
     let p = Palette::for_ctx(ctx);
@@ -165,11 +238,11 @@ pub fn render_settings_modal(
                         ui.label("Color Themes");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Open VSX Store…").pointer().clicked() {
-                                *open_themes_store = true;
+                                effects.open_themes_store = true;
                                 modal.open = false;
                             }
                             if ui.button("Select Theme…").pointer().clicked() {
-                                *open_theme_picker = true;
+                                effects.open_theme_picker = true;
                                 modal.open = false;
                             }
                         });
@@ -244,6 +317,106 @@ pub fn render_settings_modal(
                 });
 
                 ui.add_space(Space::MD);
+                section_card(ui, &p, "GLOBAL HOTKEY", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Enable global shortcut to show window");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .checkbox(&mut settings.global_hotkey_enabled, "")
+                                .changed()
+                            {
+                                settings.save();
+                                effects.hotkey_changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(Space::XS);
+                    ui.horizontal(|ui| {
+                        ui.label("Shortcut");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let rec_label = if modal.recording_hotkey {
+                                "Press keys… (Esc cancel)"
+                            } else {
+                                "Record"
+                            };
+                            if ui.button(rec_label).pointer().clicked() {
+                                modal.recording_hotkey = !modal.recording_hotkey;
+                            }
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut settings.global_hotkey)
+                                    .desired_width(140.0)
+                                    .hint_text("Ctrl+Alt+P"),
+                            );
+                            if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                settings.save();
+                                effects.hotkey_changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(Space::XS);
+                    ui.horizontal(|ui| {
+                        if let Some(err) = hotkey_error {
+                            ui.label(
+                                RichText::new(err)
+                                    .size(TextSize::XS)
+                                    .color(p.deleted),
+                            );
+                        } else if let Some(active) = hotkey_active {
+                            ui.label(
+                                RichText::new(format!("Active: {active}"))
+                                    .size(TextSize::XS)
+                                    .color(p.added),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Disabled")
+                                    .size(TextSize::XS)
+                                    .color(p.text_dim),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Apply").pointer().clicked() {
+                                settings.save();
+                                effects.hotkey_changed = true;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(Space::MD);
+                section_card(ui, &p, "MINI-HUD", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Compact Floating Mini-HUD mode");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.checkbox(&mut settings.mini_hud_mode, "").changed() {
+                                settings.save();
+                                effects.mini_hud_changed = true;
+                                if settings.mini_hud_mode {
+                                    modal.open = false;
+                                }
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Always on top in Mini-HUD mode");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .checkbox(&mut settings.mini_hud_always_on_top, "")
+                                .changed()
+                            {
+                                settings.save();
+                                effects.mini_hud_changed = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Switches NightPorts into a tiny floating pill with pinned services, live RAM/CPU, and quick restart. Only toggled here in Settings.")
+                            .size(TextSize::XS)
+                            .color(p.text_dim),
+                    );
+                });
+
+                ui.add_space(Space::MD);
                 section_card(ui, &p, "SAFETY", |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Confirm before killing non-system processes");
@@ -266,6 +439,7 @@ pub fn render_settings_modal(
                 ui.add_space(Space::MD);
                 section_card(ui, &p, "SHORTCUTS", |ui| {
                     for (keys, desc) in [
+                        ("Ctrl+1 / 2 / 3 / 4", "Services / Ports / History / RAM"),
                         ("Ctrl+K / Ctrl+Shift+P", "Command Palette"),
                         ("Ctrl+P", "Quick Jump to Port / Process / Service"),
                         ("Ctrl+K Ctrl+T", "Select Color Theme"),
@@ -305,7 +479,9 @@ pub fn render_settings_modal(
 
     if !open {
         modal.open = false;
+        modal.recording_hotkey = false;
     }
+    effects
 }
 
 fn section_card(ui: &mut egui::Ui, p: &Palette, title: &str, body: impl FnOnce(&mut egui::Ui)) {
