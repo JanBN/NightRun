@@ -1631,20 +1631,6 @@ pub fn show(
                                         actions.push(ServicesAction::ImportFolder);
                                     }
 
-                                    if state.has_active_filters()
-                                        && paint_toolbar_icon_btn(
-                                            ui,
-                                            Icon::Close,
-                                            "Clear all filters",
-                                            false,
-                                            Some(p.modified),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.clear_filters();
-                                        actions.push(ServicesAction::ViewConfigChanged);
-                                    }
-
                                     // Separate Expand All & Collapse All buttons
                                     if paint_toolbar_icon_btn(
                                         ui,
@@ -6696,18 +6682,58 @@ fn render_run_console_workbench(
                 };
 
                 let mut read_only_text = combined.as_str();
+                let log_edit_id = egui::Id::unique(("svc-log-edit", run.run_id));
+                let dragging_log_selection = ui.is_being_dragged(log_edit_id)
+                    && ui.input(|i| i.pointer.primary_down());
                 egui::ScrollArea::both()
                     .id_salt(("svc-run-logs", run.run_id))
-                    .stick_to_bottom(state.auto_scroll)
+                    .stick_to_bottom(state.auto_scroll && !dragging_log_selection)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let output = egui::TextEdit::multiline(&mut read_only_text)
-                            .id(egui::Id::unique(("svc-log-edit", run.run_id)))
+                            .id(log_edit_id)
                             .font(FontId::monospace(log_font_size))
                             .frame(Frame::NONE)
                             .desired_width(f32::INFINITY)
                             .layouter(&mut layouter)
                             .show(ui);
+
+                        // Auto-scroll the log viewport when drag-selecting past its edges
+                        let is_dragging = ui.is_being_dragged(output.response.id)
+                            && ui.input(|i| i.pointer.primary_down());
+                        if is_dragging
+                            && let Some(pointer_pos) = ui.input(|i| i.pointer.latest_pos())
+                        {
+                            let viewport = ui.clip_rect();
+                            let edge_margin = 4.0_f32;
+                            let speed_for = |dist: f32| (100.0 + dist * 10.0).min(1800.0);
+                            let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.1);
+                            let mut scroll_delta = egui::Vec2::ZERO;
+
+                            if pointer_pos.y > viewport.bottom() - edge_margin {
+                                let dist = pointer_pos.y - (viewport.bottom() - edge_margin);
+                                scroll_delta.y -= speed_for(dist) * dt;
+                            } else if pointer_pos.y < viewport.top() + edge_margin {
+                                let dist = (viewport.top() + edge_margin) - pointer_pos.y;
+                                scroll_delta.y += speed_for(dist) * dt;
+                            }
+
+                            if pointer_pos.x > viewport.right() - edge_margin {
+                                let dist = pointer_pos.x - (viewport.right() - edge_margin);
+                                scroll_delta.x -= speed_for(dist) * dt;
+                            } else if pointer_pos.x < viewport.left() + edge_margin {
+                                let dist = (viewport.left() + edge_margin) - pointer_pos.x;
+                                scroll_delta.x += speed_for(dist) * dt;
+                            }
+
+                            if scroll_delta != egui::Vec2::ZERO {
+                                ui.scroll_with_delta_animation(
+                                    scroll_delta,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                        }
 
                         // Hover pointer cursor + tooltip when hovering any URL in the log
                         let hovered_url = ui
