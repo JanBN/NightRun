@@ -53,6 +53,34 @@ pub enum Icon {
     More,
     Alert,
     Edit,
+    Database,
+    Cpu,
+    Mobile,
+    Bolt,
+    Package,
+    Bug,
+    Rocket,
+    Layers,
+}
+
+/// Map a configurable `ServiceIcon` to a vector `Icon`, or `None` for the default.
+pub fn service_icon_to_icon(icon: nightports_core::model::ServiceIcon) -> Option<Icon> {
+    use nightports_core::model::ServiceIcon;
+    match icon {
+        ServiceIcon::None => None,
+        ServiceIcon::Globe => Some(Icon::Globe),
+        ServiceIcon::Server => Some(Icon::Server),
+        ServiceIcon::Database => Some(Icon::Database),
+        ServiceIcon::Terminal => Some(Icon::Terminal),
+        ServiceIcon::Cpu => Some(Icon::Cpu),
+        ServiceIcon::Mobile => Some(Icon::Mobile),
+        ServiceIcon::Bolt => Some(Icon::Bolt),
+        ServiceIcon::Package => Some(Icon::Package),
+        ServiceIcon::Bug => Some(Icon::Bug),
+        ServiceIcon::Rocket => Some(Icon::Rocket),
+        ServiceIcon::Shield => Some(Icon::Shield),
+        ServiceIcon::Layers => Some(Icon::Layers),
+    }
 }
 
 /// Paint a crisp 16x16 vector icon centered in `rect`.
@@ -364,6 +392,121 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Edit => {
             line(&[(-4.2, 4.2), (-1.4, 3.6), (4.2, -2.0), (2.0, -4.2), (-3.6, 1.4), (-4.2, 4.2)]);
+        }
+        Icon::Database => {
+            // Cylinder top ellipse (approximated) + sides + bottom arc
+            let rx = 4.6_f32;
+            let ry = 1.8_f32;
+            let top: Vec<Pos2> = (0..=20)
+                .map(|i| {
+                    let a = (i as f32 / 20.0) * std::f32::consts::TAU;
+                    at(rx * a.cos(), -3.4 + ry * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(top, thin));
+            let mid: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = (i as f32 / 12.0) * std::f32::consts::PI;
+                    at(rx * a.cos(), 0.0 + ry * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(mid, thin));
+            let bot: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = (i as f32 / 12.0) * std::f32::consts::PI;
+                    at(rx * a.cos(), 3.4 + ry * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(bot, thin));
+            line(&[(-rx, -3.4), (-rx, 3.4)]);
+            line(&[(rx, -3.4), (rx, 3.4)]);
+        }
+        Icon::Cpu => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(6.4, 6.4)),
+                1.0,
+                thin,
+                StrokeKind::Middle,
+            );
+            painter.rect_filled(Rect::from_center_size(c, vec2(2.6, 2.6)), 0.5, color);
+            for d in [-2.0_f32, 0.0, 2.0] {
+                line(&[(d, -3.2), (d, -5.2)]);
+                line(&[(d, 3.2), (d, 5.2)]);
+                line(&[(-3.2, d), (-5.2, d)]);
+                line(&[(3.2, d), (5.2, d)]);
+            }
+        }
+        Icon::Mobile => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(6.4, 10.6)),
+                1.4,
+                thin,
+                StrokeKind::Middle,
+            );
+            line(&[(-1.4, -3.6), (1.4, -3.6)]);
+            painter.circle_filled(at(0.0, 3.7), 0.7, color);
+        }
+        Icon::Bolt => {
+            painter.add(Shape::closed_line(
+                vec![
+                    at(0.8, -5.4),
+                    at(-4.0, 0.6),
+                    at(-0.2, 0.6),
+                    at(-1.2, 5.4),
+                    at(4.2, -1.0),
+                    at(0.2, -1.0),
+                ],
+                thin,
+            ));
+        }
+        Icon::Package => {
+            painter.add(Shape::closed_line(
+                vec![
+                    at(0.0, -5.2),
+                    at(4.8, -2.6),
+                    at(4.8, 2.6),
+                    at(0.0, 5.2),
+                    at(-4.8, 2.6),
+                    at(-4.8, -2.6),
+                ],
+                thin,
+            ));
+            line(&[(-4.8, -2.6), (0.0, 0.0), (4.8, -2.6)]);
+            line(&[(0.0, 0.0), (0.0, 5.2)]);
+        }
+        Icon::Bug => {
+            painter.circle_stroke(at(0.0, 0.8), 3.3, thin);
+            line(&[(-1.6, -2.2), (-2.6, -4.4)]);
+            line(&[(1.6, -2.2), (2.6, -4.4)]);
+            line(&[(-3.3, 0.2), (-5.2, -0.4)]);
+            line(&[(3.3, 0.2), (5.2, -0.4)]);
+            line(&[(-3.3, 2.0), (-5.2, 3.0)]);
+            line(&[(3.3, 2.0), (5.2, 3.0)]);
+            line(&[(0.0, -2.4), (0.0, 4.0)]);
+        }
+        Icon::Rocket => {
+            painter.add(Shape::closed_line(
+                vec![
+                    at(4.2, -4.4),
+                    at(3.6, -0.2),
+                    at(0.2, 3.2),
+                    at(-3.2, -0.2),
+                    at(0.2, -3.6),
+                ],
+                thin,
+            ));
+            painter.circle_stroke(at(1.4, -1.6), 1.0, thin);
+            line(&[(-1.6, 1.6), (-4.2, 4.2)]);
+            line(&[(-2.8, 0.2), (-4.8, 0.8)]);
+            line(&[(-0.2, 2.8), (-0.8, 4.8)]);
+        }
+        Icon::Layers => {
+            painter.add(Shape::closed_line(
+                vec![at(0.0, -4.8), at(5.2, -2.0), at(0.0, 0.8), at(-5.2, -2.0)],
+                thin,
+            ));
+            line(&[(-5.2, 1.0), (0.0, 3.6), (5.2, 1.0)]);
+            line(&[(-5.2, 3.2), (0.0, 5.6), (5.2, 3.2)]);
         }
     }
 }

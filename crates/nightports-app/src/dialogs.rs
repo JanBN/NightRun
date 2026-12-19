@@ -3,7 +3,7 @@ use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 use egui::{Align2, Color32, Key, RichText, vec2};
-use nightports_core::model::{DevServiceConfig, ServiceColor, ServiceRunner, new_id};
+use nightports_core::model::{DevServiceConfig, ServiceColor, ServiceIcon, ServiceRunner, new_id};
 use nightports_core::services::{self, PackageScript};
 
 pub struct ConfirmKillDialog {
@@ -144,6 +144,7 @@ pub struct ServiceDialog {
     pub group: String,
     pub notes: String,
     pub color: ServiceColor,
+    pub icon: ServiceIcon,
     pub runner: ServiceRunner,
     pub error: Option<String>,
     pub detected_dir: String,
@@ -173,6 +174,7 @@ impl ServiceDialog {
             },
             notes: String::new(),
             color: ServiceColor::Blue,
+            icon: ServiceIcon::None,
             runner: ServiceRunner::Auto,
             error: None,
             detected_dir: String::new(),
@@ -194,6 +196,7 @@ impl ServiceDialog {
             group: cfg.group.clone(),
             notes: cfg.notes.clone(),
             color: cfg.color,
+            icon: cfg.icon,
             runner: cfg.runner,
             error: None,
             detected_dir: String::new(),
@@ -217,6 +220,7 @@ impl ServiceDialog {
             group: "Local".to_string(),
             notes: String::new(),
             color: ServiceColor::Teal,
+            icon: ServiceIcon::None,
             runner: ServiceRunner::Auto,
             error: None,
             detected_dir: String::new(),
@@ -510,6 +514,48 @@ pub fn show_service_dialog(
                     });
                     ui.end_row();
 
+                    ui.label("Icon");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for ic in ServiceIcon::ALL {
+                            let active = dlg.icon == ic;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
+                            let bg = if active {
+                                p.accent.gamma_multiply(0.22)
+                            } else if resp.hovered() {
+                                p.hover
+                            } else {
+                                p.control
+                            };
+                            let border = if active { p.accent } else { p.border };
+                            ui.painter().rect_filled(rect, 4.0, bg);
+                            ui.painter().rect_stroke(
+                                rect,
+                                4.0,
+                                egui::Stroke::new(if active { 1.4 } else { 1.0 }, border),
+                                egui::StrokeKind::Inside,
+                            );
+                            if let Some(vec_icon) = widgets::service_icon_to_icon(ic) {
+                                let fg = if active { p.accent } else { p.text };
+                                widgets::paint_icon(ui.painter(), rect.shrink(5.0), vec_icon, fg);
+                            } else {
+                                ui.painter().circle_stroke(
+                                    rect.center(),
+                                    4.0,
+                                    egui::Stroke::new(
+                                        1.1,
+                                        if active { p.accent } else { p.text_dim },
+                                    ),
+                                );
+                            }
+                            if resp.on_hover_text(ic.label()).pointer().clicked() {
+                                dlg.icon = ic;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Options");
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut dlg.auto_restart, "Auto-restart on exit");
@@ -555,6 +601,7 @@ pub fn show_service_dialog(
                                 auto_restart: dlg.auto_restart,
                                 group: dlg.group.trim().to_string(),
                                 color: dlg.color,
+                                icon: dlg.icon,
                                 runner: dlg.runner,
                                 pinned: dlg.pinned,
                                 notes: dlg.notes.trim().to_string(),

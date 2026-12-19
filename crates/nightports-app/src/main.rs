@@ -13,6 +13,7 @@ mod quick_open;
 mod services_view;
 mod settings;
 mod shell;
+mod terminal;
 mod theme;
 mod theme_picker;
 mod theme_store;

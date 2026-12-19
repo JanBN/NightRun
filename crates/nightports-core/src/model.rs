@@ -529,6 +529,60 @@ impl ServiceColor {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceIcon {
+    #[default]
+    None,
+    Globe,
+    Server,
+    Database,
+    Terminal,
+    Cpu,
+    Mobile,
+    Bolt,
+    Package,
+    Bug,
+    Rocket,
+    Shield,
+    Layers,
+}
+
+impl ServiceIcon {
+    pub const ALL: [ServiceIcon; 13] = [
+        ServiceIcon::None,
+        ServiceIcon::Globe,
+        ServiceIcon::Server,
+        ServiceIcon::Database,
+        ServiceIcon::Terminal,
+        ServiceIcon::Cpu,
+        ServiceIcon::Mobile,
+        ServiceIcon::Bolt,
+        ServiceIcon::Package,
+        ServiceIcon::Bug,
+        ServiceIcon::Rocket,
+        ServiceIcon::Shield,
+        ServiceIcon::Layers,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceIcon::None => "None (default)",
+            ServiceIcon::Globe => "Web / Frontend",
+            ServiceIcon::Server => "Server / API",
+            ServiceIcon::Database => "Database",
+            ServiceIcon::Terminal => "Terminal / Script",
+            ServiceIcon::Cpu => "Build / Worker",
+            ServiceIcon::Mobile => "Mobile / APK",
+            ServiceIcon::Bolt => "Fast / Watcher",
+            ServiceIcon::Package => "Package / Sync",
+            ServiceIcon::Bug => "Tests / Debug",
+            ServiceIcon::Rocket => "Deploy / Prod",
+            ServiceIcon::Shield => "Auth / Proxy",
+            ServiceIcon::Layers => "Admin / Stack",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceRunner {
     #[default]
     Auto,
@@ -579,6 +633,7 @@ pub struct DevServiceConfig {
     pub auto_restart: bool,
     pub group: String,
     pub color: ServiceColor,
+    pub icon: ServiceIcon,
     pub runner: ServiceRunner,
     pub pinned: bool,
     pub notes: String,
@@ -595,6 +650,7 @@ impl Default for DevServiceConfig {
             auto_restart: false,
             group: "Local".to_string(),
             color: ServiceColor::Blue,
+            icon: ServiceIcon::None,
             runner: ServiceRunner::Auto,
             pinned: false,
             notes: String::new(),

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::fonts::semibold;
+use crate::terminal::{self, TerminalAction, TerminalManager};
 use crate::theme::{Palette, Radius, TextSize};
 use crate::widgets::{self, Icon};
 use egui::{
@@ -12,7 +13,7 @@ use egui::{
 use nightports_core::model::{
     DEFAULT_LOG_FONT_SIZE, DevServiceConfig, DevServiceState, DirectoryPathMode, LogStream,
     MAX_LOG_FONT_SIZE, MIN_LOG_FONT_SIZE, PortKey, PortSnapshot, ServiceColor, ServiceGroupBy,
-    ServiceGroupMeta, ServiceRunner, ServiceSortBy, ServiceViewConfig,
+    ServiceGroupMeta, ServiceIcon, ServiceRunner, ServiceSortBy, ServiceViewConfig,
 };
 use nightports_core::services::{self, ServiceManager};
 
@@ -43,6 +44,7 @@ pub enum ServicesAction {
     CloseRunsRight(u64),
     TogglePinRun(u64),
     SetRunColor(u64, ServiceColor),
+    SetRunIcon(u64, ServiceIcon),
     MoveRun { run_id: u64, target_run_id: u64, after: bool },
     ClearRunLogs(u64),
     StartIds(Vec<String>),
@@ -53,6 +55,7 @@ pub enum ServicesAction {
     OpenBrowser(String),
     OpenFolder(String),
     OpenTerminal(String),
+    OpenIntegratedTerminal { service_id: String, working_dir: String },
     JumpToPort(PortKey),
     CopyText { label: &'static str, text: String },
     // Group management
@@ -67,6 +70,7 @@ pub enum ServicesAction {
     StopGroups(Vec<String>),
     DeleteServices(Vec<String>),
     SetServicesColor { ids: Vec<String>, color: ServiceColor },
+    SetServicesIcon { ids: Vec<String>, icon: ServiceIcon },
     SetServicesPinned { ids: Vec<String>, pinned: bool },
     MoveServicesToGroup { ids: Vec<String>, group: String },
     ReorderGroup { group: String, target_group: String, after: bool },
@@ -145,6 +149,12 @@ pub struct ServicesUiState {
     pub view: ServiceViewConfig,
     pub organizer_open: bool,
     pub ports_dialog_service_id: Option<String>,
+    pub terminal: TerminalManager,
+    pub sidebar_collapsed: bool,
+    pub ports_tab_open: bool,
+    pub ports_tab_active: bool,
+    pub history_tab_open: bool,
+    pub history_tab_active: bool,
     drag: Option<TreeDrag>,
     tab_drag: Option<u64>,
 }
@@ -172,6 +182,12 @@ impl Default for ServicesUiState {
             view: ServiceViewConfig::default(),
             organizer_open: false,
             ports_dialog_service_id: None,
+            terminal: TerminalManager::default(),
+            sidebar_collapsed: false,
+            ports_tab_open: false,
+            ports_tab_active: false,
+            history_tab_open: false,
+            history_tab_active: false,
             drag: None,
             tab_drag: None,
         }
@@ -276,6 +292,45 @@ fn color_swatch_menu_item(ui: &mut Ui, col: ServiceColor, selected: bool) -> egu
     resp
 }
 
+fn icon_menu_item(ui: &mut Ui, icon: ServiceIcon, selected: bool, p: &Palette) -> egui::Response {
+    let label = format!("     {}", icon.label());
+    let resp = ui.selectable_label(selected, label);
+    let icon_rect = Rect::from_center_size(
+        pos2(resp.rect.left() + 10.0, resp.rect.center().y),
+        vec2(12.0, 12.0),
+    );
+    if let Some(vec_icon) = widgets::service_icon_to_icon(icon) {
+        let fg = if selected { p.accent } else { p.text_dim };
+        widgets::paint_icon(ui.painter(), icon_rect, vec_icon, fg);
+    } else {
+        ui.painter().circle_stroke(
+            icon_rect.center(),
+            3.5,
+            Stroke::new(1.0, p.text_dim.gamma_multiply(0.6)),
+        );
+    }
+    resp
+}
+
+/// Paint a status dot. When `is_live` is true, pulses smoothly with a breathing halo
+/// and schedules gentle repaints so the animation stays alive without wasting CPU when stopped.
+fn paint_status_dot(ui: &Ui, center: Pos2, radius: f32, color: Color32, is_live: bool) {
+    if is_live {
+        let t = ui.ctx().input(|i| i.time);
+        let pulse = ((t * 3.4).sin() * 0.5 + 0.5) as f32; // 0.0..=1.0
+        let halo_r = radius * (1.45 + 0.85 * pulse);
+        let halo_alpha = 0.38 * (1.0 - 0.62 * pulse);
+        ui.painter()
+            .circle_filled(center, halo_r, color.gamma_multiply(halo_alpha));
+        let core_r = radius * (0.94 + 0.08 * pulse);
+        ui.painter().circle_filled(center, core_r, color);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+    } else {
+        ui.painter().circle_filled(center, radius, color);
+    }
+}
+
 fn select_range(order: &[String], anchor: Option<&str>, target: &str) -> Vec<String> {
     if let Some(anc) = anchor
         && let (Some(i1), Some(i2)) = (
@@ -340,11 +395,7 @@ fn status_pill(ui: &mut Ui, status: DevServiceState, p: &Palette) {
         .rect_stroke(rect, h * 0.5, Stroke::new(1.0, border), StrokeKind::Inside);
 
     let dot_center = pos2(rect.left() + 10.5, rect.center().y);
-    if is_live {
-        let halo = blend(fill, color, if dark { 0.35 } else { 0.25 });
-        ui.painter().circle_filled(dot_center, 4.5, halo);
-    }
-    ui.painter().circle_filled(dot_center, 2.5, color);
+    paint_status_dot(ui, dot_center, 2.5, color, is_live);
 
     ui.painter().galley(
         pos2(
@@ -1086,6 +1137,8 @@ pub fn show(
     snapshot: &PortSnapshot,
     state: &mut ServicesUiState,
     actions: &mut Vec<ServicesAction>,
+    render_ports: impl FnOnce(&mut Ui),
+    render_history: impl FnOnce(&mut Ui),
 ) {
     let p = Palette::of(ui);
     let total_w = ui.available_width();
@@ -1130,6 +1183,7 @@ pub fn show(
         // ══════════════════════════════════════════════════════════════════════
         // LEFT: NightDB-style SERVICES explorer sidebar
         // ══════════════════════════════════════════════════════════════════════
+        if !state.sidebar_collapsed {
         ui.vertical(|ui| {
             ui.set_width(sidebar_w);
             ui.set_min_height(ui.available_height());
@@ -1999,6 +2053,7 @@ pub fn show(
                 Stroke::new(1.0, p.border),
             );
         }
+        } // !state.sidebar_collapsed
 
         // ══════════════════════════════════════════════════════════════════════
         // RIGHT: NightDB-style Tab Bar + LogCat Live Console Workbench
@@ -2019,10 +2074,13 @@ pub fn show(
             ui.spacing_mut().item_spacing = saved_spacing;
 
             // Render NightDB-style Run Tab Bar whenever at least 1 tab exists
-            if !manager.runs.is_empty() {
+            if !manager.runs.is_empty() || state.ports_tab_open || state.history_tab_open {
                 render_run_tab_bar(ui, services_list, manager, snapshot, state, &p, actions);
             }
 
+            let ports_tab_active = state.ports_tab_open && state.ports_tab_active;
+            let history_tab_active =
+                !ports_tab_active && state.history_tab_open && state.history_tab_active;
             let active_run = state.active_run_id.and_then(|id| manager.run(id));
             let selected_svc = active_run
                 .and_then(|r| services_list.iter().find(|s| s.id == r.service_id))
@@ -2033,7 +2091,15 @@ pub fn show(
                         .and_then(|id| services_list.iter().find(|s| s.id == id))
                 });
 
-            if let Some(run) = active_run {
+            if ports_tab_active {
+                ui.vertical(|ui| {
+                    render_ports(ui);
+                });
+            } else if history_tab_active {
+                ui.vertical(|ui| {
+                    render_history(ui);
+                });
+            } else if let Some(run) = active_run {
                 render_run_console_workbench(
                     ui,
                     run,
@@ -2044,7 +2110,7 @@ pub fn show(
                     actions,
                 );
             } else if let Some(svc) = selected_svc {
-                render_service_preview(ui, svc, &p, actions);
+                render_service_preview(ui, svc, state, &p, actions);
             } else {
                 // Welcome empty state
                 Frame::new()
@@ -2774,29 +2840,37 @@ fn render_service_row(
         });
     }
 
-    // Left: status dot + runner badge + name
+    // Left: status dot + optional custom icon or runner badge + name
     let mut x = base_x + depth as f32 * INDENT + 10.0;
     let cy = rect.center().y;
-    if status.is_active() {
-        ui.painter().circle_filled(pos2(x, cy), 4.8, sc.gamma_multiply(0.24));
-    }
-    ui.painter().circle_filled(pos2(x, cy), 3.1, sc);
+    paint_status_dot(ui, pos2(x, cy), 3.1, sc, status.is_active());
     x += 10.0;
 
-    // Compact runner badge
-    let rc = runner_accent(runner, p);
-    let badge_galley = ui
-        .painter()
-        .layout_no_wrap(runner.badge().to_string(), semibold(8.5), rc);
-    let bw = badge_galley.size().x + 7.0;
-    let br = Rect::from_min_size(pos2(x, cy - 7.0), vec2(bw, 14.0));
-    ui.painter().rect_filled(br, 3.0, rc.gamma_multiply(0.14));
-    ui.painter().galley(
-        pos2(br.left() + 3.5, cy - badge_galley.size().y * 0.5),
-        badge_galley,
-        rc,
-    );
-    x += bw + 6.0;
+    if let Some(vec_icon) = widgets::service_icon_to_icon(svc.icon) {
+        let icon_col = if status.is_active() || status == DevServiceState::Crashed || has_errors {
+            sc
+        } else {
+            p.text_dim.gamma_multiply(0.75)
+        };
+        let icon_rect = Rect::from_center_size(pos2(x + 6.5, cy), vec2(13.0, 13.0));
+        widgets::paint_icon(ui.painter(), icon_rect, vec_icon, icon_col);
+        x += 19.0;
+    } else {
+        // Compact runner badge
+        let rc = runner_accent(runner, p);
+        let badge_galley = ui
+            .painter()
+            .layout_no_wrap(runner.badge().to_string(), semibold(8.5), rc);
+        let bw = badge_galley.size().x + 7.0;
+        let br = Rect::from_min_size(pos2(x, cy - 7.0), vec2(bw, 14.0));
+        ui.painter().rect_filled(br, 3.0, rc.gamma_multiply(0.14));
+        ui.painter().galley(
+            pos2(br.left() + 3.5, cy - badge_galley.size().y * 0.5),
+            badge_galley,
+            rc,
+        );
+        x += bw + 6.0;
+    }
 
     // Right side reserve
     let right_reserve = if status.is_active() {
@@ -3076,6 +3150,8 @@ fn render_service_row(
             state.selected_services.clear();
             state.service_selection_anchor = Some(svc.id.clone());
             state.selected_id = Some(svc.id.clone());
+            state.ports_tab_active = false;
+            state.history_tab_active = false;
             if let Some(latest) = manager.latest_run_for_service(&svc.id) {
                 state.active_run_id = Some(latest.run_id);
             } else {
@@ -3216,6 +3292,17 @@ fn render_service_row(
                     }
                 }
             });
+            ui.menu_button("Set Icon", |ui| {
+                for ic in ServiceIcon::ALL {
+                    if icon_menu_item(ui, ic, ic == svc.icon, p).clicked() {
+                        actions.push(ServicesAction::SetServicesIcon {
+                            ids: vec![svc.id.clone()],
+                            icon: ic,
+                        });
+                        ui.close();
+                    }
+                }
+            });
             if ui
                 .button(if svc.pinned { "Unpin" } else { "Pin to Top" })
                 .clicked()
@@ -3242,11 +3329,18 @@ fn render_service_row(
             });
             if !svc.working_dir.trim().is_empty() {
                 ui.separator();
+                if ui.button("Open Integrated Terminal").clicked() {
+                    actions.push(ServicesAction::OpenIntegratedTerminal {
+                        service_id: svc.id.clone(),
+                        working_dir: svc.working_dir.clone(),
+                    });
+                    ui.close();
+                }
                 if ui.button("Open Folder").clicked() {
                     actions.push(ServicesAction::OpenFolder(svc.working_dir.clone()));
                     ui.close();
                 }
-                if ui.button("Open Terminal Here").clicked() {
+                if ui.button("Open External Terminal").clicked() {
                     actions.push(ServicesAction::OpenTerminal(svc.working_dir.clone()));
                     ui.close();
                 }
@@ -3265,6 +3359,107 @@ fn render_service_row(
             }
         });
     }
+}
+
+/// Render a workbench tab for built-in views (Ports, Session History).
+/// Returns `(clicked, closed)`.
+fn render_special_tab(
+    ui: &mut Ui,
+    close_id: &'static str,
+    label: &str,
+    icon: Icon,
+    is_active_tab: bool,
+    tab_bar_h: f32,
+    p: &Palette,
+) -> (bool, bool) {
+    let font = if is_active_tab {
+        semibold(11.5)
+    } else {
+        FontId::proportional(11.5)
+    };
+    let title_fg = if is_active_tab { p.text } else { p.text_dim };
+    let title_galley = ui.painter().layout_no_wrap(label.to_string(), font, title_fg);
+    let tab_w = (10.0 + 16.0 + title_galley.size().x + 20.0 + 8.0).clamp(86.0, 150.0);
+    let tab_h = tab_bar_h - 4.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+
+    let bg = if is_active_tab {
+        p.bg
+    } else if hovered {
+        p.hover
+    } else {
+        p.panel_bg
+    };
+    let corner = egui::CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter().rect_filled(rect, corner, bg);
+    let border_col = if is_active_tab {
+        p.border
+    } else {
+        p.border.gamma_multiply(0.55)
+    };
+    ui.painter().rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0, border_col),
+        StrokeKind::Inside,
+    );
+    if is_active_tab {
+        let strip = Rect::from_min_size(
+            rect.min + vec2(3.0, 0.0),
+            vec2(rect.width() - 6.0, 2.5),
+        );
+        ui.painter().rect_filled(strip, 1.5, p.accent);
+        let bot = Rect::from_min_size(
+            pos2(rect.left() + 1.0, rect.bottom() - 1.5),
+            vec2(rect.width() - 2.0, 2.5),
+        );
+        ui.painter().rect_filled(bot, 0.0, p.bg);
+    }
+
+    let cy = rect.center().y + 1.0;
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 15.0, cy), vec2(13.0, 13.0));
+    widgets::paint_icon(
+        ui.painter(),
+        icon_rect,
+        icon,
+        if is_active_tab { p.accent } else { p.text_dim },
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 26.0, cy - title_galley.size().y * 0.5),
+        title_galley,
+        title_fg,
+    );
+
+    let close_rect = Rect::from_center_size(pos2(rect.right() - 12.0, cy), vec2(16.0, 16.0));
+    let close_resp = ui.interact(close_rect, ui.scope_id().with(close_id), Sense::click());
+    let show_close = is_active_tab || hovered || close_resp.hovered();
+    let close_clicked = close_resp.clicked();
+    if show_close {
+        if close_resp.hovered() {
+            ui.painter().rect_filled(close_rect, 3.5, p.hover);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        widgets::paint_icon(
+            ui.painter(),
+            close_rect.shrink(3.5),
+            Icon::Close,
+            if close_resp.hovered() { p.text } else { p.text_dim },
+        );
+    }
+
+    if resp.hovered() && !close_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let closed = close_clicked || resp.middle_clicked();
+    let clicked = !closed && resp.clicked();
+    (clicked, closed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3319,8 +3514,12 @@ fn render_run_tab_bar(
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
                                 let total_tabs = manager.runs.len();
+                                let special_active = (state.ports_tab_open
+                                    && state.ports_tab_active)
+                                    || (state.history_tab_open && state.history_tab_active);
                                 for (idx, run) in manager.runs.iter().enumerate() {
-                                    let is_active_tab = state.active_run_id == Some(run.run_id);
+                                    let is_active_tab =
+                                        !special_active && state.active_run_id == Some(run.run_id);
                                     let is_live = run.is_active();
                                     let has_err = run.runtime.has_errors();
                                     let err_n = run.runtime.error_count();
@@ -3343,15 +3542,26 @@ fn render_run_tab_bar(
                                         ui.painter().layout_no_wrap(title, font, title_fg);
 
                                     let pin_w = if run.pinned { 14.0 } else { 0.0 };
+                                    let icon_w = if run.icon != ServiceIcon::None {
+                                        16.0
+                                    } else {
+                                        0.0
+                                    };
                                     let err_w = if has_err {
                                         if err_n > 0 { 22.0 } else { 12.0 }
                                     } else {
                                         0.0
                                     };
                                     let close_w = if run.pinned { 0.0 } else { 20.0 };
-                                    let tab_w =
-                                        (12.0 + 14.0 + pin_w + title_galley.size().x + err_w + close_w + 8.0)
-                                            .clamp(90.0, 240.0);
+                                    let tab_w = (12.0
+                                        + 14.0
+                                        + icon_w
+                                        + pin_w
+                                        + title_galley.size().x
+                                        + err_w
+                                        + close_w
+                                        + 8.0)
+                                        .clamp(90.0, 260.0);
                                     let tab_h = tab_bar_h - 4.0;
                                     let (rect, resp) = ui.allocate_exact_size(
                                         vec2(tab_w, tab_h),
@@ -3435,14 +3645,31 @@ fn render_run_tab_bar(
                                     let mut x = rect.left() + 10.0;
                                     let cy = rect.center().y + 1.0;
 
-                                    // Status dot with halo when running
+                                    // Status dot (pulses smoothly when running)
                                     let dot_col = status_color(run.runtime.state, has_err, p);
-                                    if is_live {
-                                        ui.painter()
-                                            .circle_filled(pos2(x + 3.0, cy), 5.0, dot_col.gamma_multiply(0.28));
-                                    }
-                                    ui.painter().circle_filled(pos2(x + 3.0, cy), 3.1, dot_col);
+                                    paint_status_dot(ui, pos2(x + 3.0, cy), 3.1, dot_col, is_live);
                                     x += 12.0;
+
+                                    if let Some(vec_icon) = widgets::service_icon_to_icon(run.icon) {
+                                        let icon_col = if is_live
+                                            || run.runtime.state == DevServiceState::Crashed
+                                            || has_err
+                                        {
+                                            dot_col
+                                        } else {
+                                            p.text_dim.gamma_multiply(0.8)
+                                        };
+                                        widgets::paint_icon(
+                                            ui.painter(),
+                                            Rect::from_center_size(
+                                                pos2(x + 5.5, cy),
+                                                vec2(12.0, 12.0),
+                                            ),
+                                            vec_icon,
+                                            icon_col,
+                                        );
+                                        x += 16.0;
+                                    }
 
                                     if run.pinned {
                                         widgets::paint_icon(
@@ -3516,6 +3743,8 @@ fn render_run_tab_bar(
                                     if !close_clicked && resp.clicked() {
                                         state.active_run_id = Some(run.run_id);
                                         state.selected_id = Some(run.service_id.clone());
+                                        state.ports_tab_active = false;
+                                        state.history_tab_active = false;
                                     }
                                     if !close_clicked && resp.middle_clicked() && !run.pinned {
                                         actions.push(ServicesAction::CloseRun(run.run_id));
@@ -3573,6 +3802,17 @@ fn render_run_tab_bar(
                                                 }
                                             });
                                         });
+                                        ui.menu_button("Tab Icon", |ui| {
+                                            for ic in ServiceIcon::ALL {
+                                                if icon_menu_item(ui, ic, ic == run.icon, p).clicked()
+                                                {
+                                                    actions.push(ServicesAction::SetRunIcon(
+                                                        run.run_id, ic,
+                                                    ));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                         ui.separator();
                                         if !run.pinned
                                             && ui.button("Close").clicked()
@@ -3607,6 +3847,46 @@ fn render_run_tab_bar(
                                             ui.close();
                                         }
                                     });
+                                }
+
+                                // Ports tab (opened from activity bar / Ctrl+2 / Ctrl+F / JumpToPort)
+                                if state.ports_tab_open {
+                                    let (clicked, closed) = render_special_tab(
+                                        ui,
+                                        "ports-tab-close",
+                                        "Ports",
+                                        Icon::Network,
+                                        state.ports_tab_active,
+                                        tab_bar_h,
+                                        p,
+                                    );
+                                    if closed {
+                                        state.ports_tab_open = false;
+                                        state.ports_tab_active = false;
+                                    } else if clicked {
+                                        state.ports_tab_active = true;
+                                        state.history_tab_active = false;
+                                    }
+                                }
+
+                                // Session History tab (opened from activity bar / Ctrl+3)
+                                if state.history_tab_open {
+                                    let (clicked, closed) = render_special_tab(
+                                        ui,
+                                        "history-tab-close",
+                                        "History",
+                                        Icon::History,
+                                        state.history_tab_active && !state.ports_tab_active,
+                                        tab_bar_h,
+                                        p,
+                                    );
+                                    if closed {
+                                        state.history_tab_open = false;
+                                        state.history_tab_active = false;
+                                    } else if clicked {
+                                        state.history_tab_active = true;
+                                        state.ports_tab_active = false;
+                                    }
                                 }
                             });
                     },
@@ -3652,14 +3932,25 @@ fn render_run_tab_bar(
 fn render_service_preview(
     ui: &mut Ui,
     svc: &DevServiceConfig,
+    state: &mut ServicesUiState,
     p: &Palette,
     actions: &mut Vec<ServicesAction>,
 ) {
     let runner = services::effective_runner(svc);
+    let avail_h = ui.available_height();
+    let term_open = state.terminal.open;
+    let term_h = if term_open {
+        terminal::effective_drawer_height(&state.terminal, avail_h)
+    } else {
+        0.0
+    };
+    let top_h = (avail_h - if term_open { term_h + 5.0 } else { 0.0 }).max(80.0);
+
     Frame::new().fill(p.bg).show(ui, |ui| {
-        ui.set_min_size(ui.available_size());
+        ui.set_min_size(vec2(ui.available_width(), top_h));
+        ui.set_max_height(top_h);
         ui.vertical_centered(|ui| {
-            ui.add_space(92.0);
+            ui.add_space((top_h * 0.22).clamp(20.0, 92.0));
             let (ir, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
             ui.painter()
                 .rect_filled(ir, Radius::LG, color_rgb(svc.color).gamma_multiply(0.14));
@@ -3687,7 +3978,7 @@ fn render_service_preview(
             });
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 220.0).max(0.0) * 0.5);
+                ui.add_space((ui.available_width() - 320.0).max(0.0) * 0.5);
                 if widgets::filled_button(
                     ui,
                     Some(Icon::Play),
@@ -3698,12 +3989,35 @@ fn render_service_preview(
                 {
                     actions.push(ServicesAction::StartRun(svc.id.clone()));
                 }
+                if ui.button("Terminal").on_hover_text("Toggle integrated terminal (Ctrl+`)").clicked() {
+                    let ctx = ui.ctx().clone();
+                    state.terminal.toggle(&ctx, &svc.id, &svc.working_dir);
+                }
                 if ui.button("Edit…").clicked() {
                     actions.push(ServicesAction::Edit(svc.id.clone()));
                 }
             });
         });
     });
+
+    if state.terminal.open {
+        terminal::render_splitter(ui, &mut state.terminal, (avail_h - 100.0).max(120.0), p);
+        let mut t_actions = Vec::new();
+        terminal::render_drawer(
+            ui,
+            &mut state.terminal,
+            &svc.id,
+            &svc.working_dir,
+            term_h,
+            p,
+            &mut t_actions,
+        );
+        for ta in t_actions {
+            match ta {
+                TerminalAction::OpenExternal(dir) => actions.push(ServicesAction::OpenTerminal(dir)),
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3766,6 +4080,19 @@ fn render_run_console_workbench(
                 if !status.is_active() {
                     let (dr, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(dr.center(), 3.2, dot_color);
+                }
+
+                if let Some(vec_icon) = widgets::service_icon_to_icon(run.icon) {
+                    let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                    let ic_col = if status.is_active()
+                        || status == DevServiceState::Crashed
+                        || rt.has_errors()
+                    {
+                        dot_color
+                    } else {
+                        p.text_dim
+                    };
+                    widgets::paint_icon(ui.painter(), ir, vec_icon, ic_col);
                 }
 
                 ui.label(
@@ -3868,6 +4195,38 @@ fn render_run_console_workbench(
                                 {
                                     actions.push(ServicesAction::OpenBrowser(pe.browser_url()));
                                 }
+                                // Integrated terminal toggle (active highlighted when drawer is open)
+                                let term_btn_active = state.terminal.open;
+                                let (trect, tresp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+                                if term_btn_active {
+                                    ui.painter().rect_filled(trect, 4.5, p.accent.gamma_multiply(0.18));
+                                    ui.painter().rect_stroke(
+                                        trect,
+                                        4.5,
+                                        Stroke::new(1.0, p.accent.gamma_multiply(0.45)),
+                                        StrokeKind::Inside,
+                                    );
+                                } else if tresp.hovered() {
+                                    ui.painter().rect_filled(trect, 4.5, p.hover);
+                                }
+                                let tfg = if term_btn_active {
+                                    p.accent
+                                } else if tresp.hovered() {
+                                    p.text
+                                } else {
+                                    p.text_dim
+                                };
+                                widgets::paint_icon(ui.painter(), trect.shrink(5.0), Icon::Terminal, tfg);
+                                if tresp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if tresp
+                                    .on_hover_text("Toggle integrated terminal (Ctrl+`)")
+                                    .clicked()
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    state.terminal.toggle(&ctx, &run.service_id, &run.working_dir);
+                                }
                                 if !run.working_dir.trim().is_empty() {
                                     if header_icon_btn(ui, Icon::Folder, "Open folder in Explorer", p)
                                         .clicked()
@@ -3876,8 +4235,8 @@ fn render_run_console_workbench(
                                     }
                                     if header_icon_btn(
                                         ui,
-                                        Icon::Terminal,
-                                        "Open terminal in working dir",
+                                        Icon::Link,
+                                        "Open external terminal (Windows Terminal)",
                                         p,
                                     )
                                     .clicked()
@@ -4108,7 +4467,14 @@ fn render_run_console_workbench(
         .collect();
 
     let status_bar_h = 28.0;
-    let body_h = (ui.available_height() - status_bar_h).max(100.0);
+    let avail_after_header = (ui.available_height() - status_bar_h).max(120.0);
+    let term_open = state.terminal.open;
+    let term_h = if term_open {
+        terminal::effective_drawer_height(&state.terminal, avail_after_header)
+    } else {
+        0.0
+    };
+    let body_h = (avail_after_header - if term_open { term_h + 5.0 } else { 0.0 }).max(60.0);
 
     // ── LogCat-style True Multi-Line Selectable Console ──────────────────────
     Frame::new()
@@ -4361,6 +4727,31 @@ fn render_run_console_workbench(
                     });
             }
         });
+
+    // ── Embedded Interactive Terminal Drawer ─────────────────────────────────
+    if state.terminal.open {
+        terminal::render_splitter(
+            ui,
+            &mut state.terminal,
+            (avail_after_header - 80.0).max(120.0),
+            p,
+        );
+        let mut t_actions = Vec::new();
+        terminal::render_drawer(
+            ui,
+            &mut state.terminal,
+            &run.service_id,
+            &run.working_dir,
+            term_h,
+            p,
+            &mut t_actions,
+        );
+        for ta in t_actions {
+            match ta {
+                TerminalAction::OpenExternal(dir) => actions.push(ServicesAction::OpenTerminal(dir)),
+            }
+        }
+    }
 
     // ── Bottom Console Status Bar ─────────────────────────────────────────────
     Frame::new()

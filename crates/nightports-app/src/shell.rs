@@ -40,6 +40,35 @@ fn bar(p: Palette, x: i8, y: i8) -> Frame {
 }
 
 impl NightPortsApp {
+    fn is_ports_visible(&self) -> bool {
+        self.active_view == ActiveView::Ports
+            || (self.active_view == ActiveView::Services
+                && self.services_ui.ports_tab_open
+                && self.services_ui.ports_tab_active)
+    }
+
+    fn is_history_visible(&self) -> bool {
+        self.active_view == ActiveView::History
+            || (self.active_view == ActiveView::Services
+                && self.services_ui.history_tab_open
+                && self.services_ui.history_tab_active
+                && !self.services_ui.ports_tab_active)
+    }
+
+    fn open_ports_tab(&mut self) {
+        self.active_view = ActiveView::Services;
+        self.services_ui.ports_tab_open = true;
+        self.services_ui.ports_tab_active = true;
+        self.services_ui.history_tab_active = false;
+    }
+
+    fn open_history_tab(&mut self) {
+        self.active_view = ActiveView::Services;
+        self.services_ui.history_tab_open = true;
+        self.services_ui.history_tab_active = true;
+        self.services_ui.ports_tab_active = false;
+    }
+
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
@@ -71,7 +100,7 @@ impl NightPortsApp {
                 .show(ui, |ui| self.themes_sidebar_ui(ui));
         }
 
-        if self.settings.show_inspector && !self.theme_browser.open && self.active_view == ActiveView::Ports {
+        if self.settings.show_inspector && !self.theme_browser.open && self.is_ports_visible() {
             egui::Panel::right("inspector")
                 .resizable(true)
                 .default_size(320.0)
@@ -118,6 +147,18 @@ impl NightPortsApp {
                         }
                         ActiveView::Services => {
                             let mut actions = Vec::new();
+                            let mut ports_actions = Vec::new();
+                            let mut clear_history = false;
+                            let filtered =
+                                filter::filter_and_sort(&self.snapshot.entries, &self.filter);
+                            let total = self.snapshot.entries.len();
+                            let filter = &mut self.filter;
+                            let selected_key = self.selected_key.as_ref();
+                            let focus_search = &mut self.focus_search;
+                            let compact = self.settings.compact_density;
+                            let port_history = &self.port_history;
+                            let history_filter = &mut self.history_filter;
+                            let history_dev_only = &mut self.history_dev_only;
                             services_view::show(
                                 ui,
                                 &self.services,
@@ -125,8 +166,34 @@ impl NightPortsApp {
                                 &self.snapshot,
                                 &mut self.services_ui,
                                 &mut actions,
+                                |ui| {
+                                    ports_view::show(
+                                        ui,
+                                        &filtered,
+                                        total,
+                                        filter,
+                                        selected_key,
+                                        focus_search,
+                                        compact,
+                                        &mut ports_actions,
+                                    );
+                                },
+                                |ui| {
+                                    history_view::show(
+                                        ui,
+                                        port_history,
+                                        history_filter,
+                                        history_dev_only,
+                                        &mut clear_history,
+                                    );
+                                },
                             );
                             self.dispatch_services(actions, &ctx);
+                            self.dispatch_ports(ports_actions, &ctx);
+                            if clear_history {
+                                self.port_history.clear();
+                                self.toast(false, "Cleared session port history.");
+                            }
                         }
                         ActiveView::History => {
                             let mut clear = false;
@@ -179,6 +246,10 @@ impl NightPortsApp {
 
             let view_label = if self.theme_browser.open {
                 "Themes".to_string()
+            } else if self.is_ports_visible() {
+                "Ports".to_string()
+            } else if self.is_history_visible() {
+                "History".to_string()
             } else {
                 match self.active_view {
                     ActiveView::Ports => "Ports".to_string(),
@@ -285,12 +356,28 @@ impl NightPortsApp {
             ui.spacing_mut().item_spacing.y = 6.0;
 
             let items = [
-                (ActiveView::Services, Icon::Server, "Dev Services (Ctrl+1)"),
-                (ActiveView::Ports, Icon::Network, "Ports Table (Ctrl+2)"),
-                (ActiveView::History, Icon::History, "Session History (Ctrl+3)"),
+                (
+                    ActiveView::Services,
+                    Icon::Server,
+                    "Dev Services (Ctrl+1) · click to toggle sidebar",
+                ),
+                (ActiveView::Ports, Icon::Network, "Ports Table in Tab (Ctrl+2)"),
+                (ActiveView::History, Icon::History, "Session History in Tab (Ctrl+3)"),
             ];
             for (view, icon, tip) in items {
-                let active = !self.theme_browser.open && self.active_view == view;
+                let active = if self.theme_browser.open {
+                    false
+                } else {
+                    match view {
+                        ActiveView::Ports => self.is_ports_visible(),
+                        ActiveView::Services => {
+                            self.active_view == ActiveView::Services
+                                && !self.is_ports_visible()
+                                && !self.is_history_visible()
+                        }
+                        ActiveView::History => self.is_history_visible(),
+                    }
+                };
                 let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
                 if active {
                     ui.painter().rect_filled(rect, Radius::MD, p.selected);
@@ -309,7 +396,23 @@ impl NightPortsApp {
                     if active { p.accent } else { p.text_dim },
                 );
                 if resp.on_hover_text(tip).pointer().clicked() {
-                    self.active_view = view;
+                    match view {
+                        ActiveView::Services => {
+                            if !self.theme_browser.open && self.active_view == ActiveView::Services
+                            {
+                                self.services_ui.sidebar_collapsed =
+                                    !self.services_ui.sidebar_collapsed;
+                            } else {
+                                self.active_view = ActiveView::Services;
+                            }
+                        }
+                        ActiveView::Ports => {
+                            self.open_ports_tab();
+                        }
+                        ActiveView::History => {
+                            self.open_history_tab();
+                        }
+                    }
                     if self.theme_browser.open {
                         self.close_themes_browser(&ctx);
                     }
@@ -460,6 +563,24 @@ impl NightPortsApp {
             return;
         }
 
+        // Ctrl+` toggles integrated terminal in Services view.
+        if self.active_view == ActiveView::Services
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Backtick))
+        {
+            if let Some(run_id) = self.services_ui.active_run_id
+                && let Some(run) = self.service_mgr.run(run_id)
+            {
+                let sid = run.service_id.clone();
+                let dir = run.working_dir.clone();
+                self.services_ui.terminal.toggle(ctx, &sid, &dir);
+            } else if let Some(sid) = self.services_ui.selected_id.clone()
+                && let Some(svc) = self.services.iter().find(|s| s.id == sid)
+            {
+                let dir = svc.working_dir.clone();
+                self.services_ui.terminal.toggle(ctx, &sid, &dir);
+            }
+        }
+
         // Global zoom shortcuts
         let (zoom_in, zoom_out, zoom_reset) = ctx.input_mut(|i| {
             (
@@ -518,7 +639,7 @@ impl NightPortsApp {
             self.trigger_scan();
         }
         if focus_f {
-            self.active_view = ActiveView::Ports;
+            self.open_ports_tab();
             self.focus_search = true;
         }
         if toggle_insp {
@@ -527,16 +648,18 @@ impl NightPortsApp {
         }
         if v1 {
             self.active_view = ActiveView::Services;
+            self.services_ui.ports_tab_active = false;
+            self.services_ui.history_tab_active = false;
         }
         if v2 {
-            self.active_view = ActiveView::Ports;
+            self.open_ports_tab();
         }
         if v3 {
-            self.active_view = ActiveView::History;
+            self.open_history_tab();
         }
 
         // Table keyboard navigation (when search input doesn't own focus)
-        if self.active_view == ActiveView::Ports && !ctx.egui_wants_keyboard_input() {
+        if self.is_ports_visible() && !ctx.egui_wants_keyboard_input() {
             let (up, down, enter, del_tree, del) = ctx.input_mut(|i| {
                 (
                     i.consume_key(Modifiers::NONE, Key::ArrowUp),
@@ -765,6 +888,8 @@ impl NightPortsApp {
                             Ok(run_id) => {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.selected_id = Some(svc.id);
+                                self.services_ui.ports_tab_active = false;
+                                self.services_ui.history_tab_active = false;
                                 self.toast(false, format!("Started '{}' in new tab.", svc.name));
                             }
                             Err(e) => self.toast(true, e),
@@ -781,6 +906,8 @@ impl NightPortsApp {
                         match self.service_mgr.start_new_run(&svc) {
                             Ok(run_id) => {
                                 self.services_ui.active_run_id = Some(run_id);
+                                self.services_ui.ports_tab_active = false;
+                                self.services_ui.history_tab_active = false;
                                 self.toast(false, format!("Restarted '{}'.", svc.name));
                             }
                             Err(e) => self.toast(true, e),
@@ -798,6 +925,8 @@ impl NightPortsApp {
                         match self.service_mgr.restart_run(run_id, &svc, &self.snapshot) {
                             Ok(()) => {
                                 self.services_ui.active_run_id = Some(run_id);
+                                self.services_ui.ports_tab_active = false;
+                                self.services_ui.history_tab_active = false;
                                 self.toast(false, format!("Restarted '{}'.", svc.name));
                             }
                             Err(e) => self.toast(true, e),
@@ -838,6 +967,9 @@ impl NightPortsApp {
                 }
                 ServicesAction::SetRunColor(run_id, color) => {
                     self.service_mgr.set_run_color(run_id, color);
+                }
+                ServicesAction::SetRunIcon(run_id, icon) => {
+                    self.service_mgr.set_run_icon(run_id, icon);
                 }
                 ServicesAction::MoveRun {
                     run_id,
@@ -881,8 +1013,16 @@ impl NightPortsApp {
                 }
                 ServicesAction::OpenFolder(path) => open_in_explorer(&path),
                 ServicesAction::OpenTerminal(path) => open_terminal_in(&path),
+                ServicesAction::OpenIntegratedTerminal {
+                    service_id,
+                    working_dir,
+                } => {
+                    self.services_ui
+                        .terminal
+                        .open_for(ctx, &service_id, &working_dir);
+                }
                 ServicesAction::JumpToPort(key) => {
-                    self.active_view = ActiveView::Ports;
+                    self.open_ports_tab();
                     self.selected_key = Some(key);
                     self.settings.show_inspector = true;
                     self.settings.save();
@@ -1076,6 +1216,32 @@ impl NightPortsApp {
                         }
                     }
                 }
+                ServicesAction::SetServicesIcon { ids, icon } => {
+                    let count = ids.len();
+                    let id_set: std::collections::HashSet<&str> =
+                        ids.iter().map(|s| s.as_str()).collect();
+                    let mut changed = false;
+                    for svc in &mut self.services {
+                        if id_set.contains(svc.id.as_str()) {
+                            svc.icon = icon;
+                            changed = true;
+                        }
+                    }
+                    for run in &mut self.service_mgr.runs {
+                        if id_set.contains(run.service_id.as_str()) {
+                            run.icon = icon;
+                        }
+                    }
+                    if changed {
+                        let _ = config::save_services(&self.services);
+                        if count > 1 {
+                            self.toast(
+                                false,
+                                format!("Set icon {} for {count} services.", icon.label()),
+                            );
+                        }
+                    }
+                }
                 ServicesAction::SetServicesPinned { ids, pinned } => {
                     let id_set: std::collections::HashSet<&str> =
                         ids.iter().map(|s| s.as_str()).collect();
@@ -1166,12 +1332,14 @@ impl NightPortsApp {
             match quick_open::show(ctx, &mut qo, &self.snapshot, &self.services) {
                 Some(QuickPick::Close) => {}
                 Some(QuickPick::Port(key)) => {
-                    self.active_view = ActiveView::Ports;
+                    self.open_ports_tab();
                     self.selected_key = Some(key);
                     self.settings.show_inspector = true;
                 }
                 Some(QuickPick::Service(id)) => {
                     self.active_view = ActiveView::Services;
+                    self.services_ui.ports_tab_active = false;
+                    self.services_ui.history_tab_active = false;
                     self.services_ui.selected_id = Some(id);
                 }
                 None => self.quick_open = Some(qo),
@@ -1237,6 +1405,11 @@ impl NightPortsApp {
                     if !grp.is_empty() && !self.services_ui.view.group_order.contains(&grp) {
                         self.services_ui.view.group_order.push(grp);
                         let _ = config::save_services_view(&self.services_ui.view);
+                    }
+                    for run in &mut self.service_mgr.runs {
+                        if run.service_id == cfg.id {
+                            run.icon = cfg.icon;
+                        }
                     }
                     if let Some(existing) = self.services.iter_mut().find(|s| s.id == cfg.id) {
                         *existing = cfg;
@@ -1396,7 +1569,7 @@ impl NightPortsApp {
             CommandAction::FilterTcp => self.filter.protocol = ProtoFilter::Tcp,
             CommandAction::FilterUdp => self.filter.protocol = ProtoFilter::Udp,
             CommandAction::FocusSearch => {
-                self.active_view = ActiveView::Ports;
+                self.open_ports_tab();
                 self.focus_search = true;
             }
             CommandAction::KillSelected | CommandAction::KillSelectedTree => {
@@ -1413,9 +1586,13 @@ impl NightPortsApp {
                     ctx.open_url(egui::OpenUrl::new_tab(e.browser_url()));
                 }
             }
-            CommandAction::SwitchPorts => self.active_view = ActiveView::Ports,
-            CommandAction::SwitchServices => self.active_view = ActiveView::Services,
-            CommandAction::SwitchHistory => self.active_view = ActiveView::History,
+            CommandAction::SwitchPorts => self.open_ports_tab(),
+            CommandAction::SwitchServices => {
+                self.active_view = ActiveView::Services;
+                self.services_ui.ports_tab_active = false;
+                self.services_ui.history_tab_active = false;
+            }
+            CommandAction::SwitchHistory => self.open_history_tab(),
             CommandAction::ToggleInspector => {
                 self.settings.show_inspector = !self.settings.show_inspector;
                 self.settings.save();

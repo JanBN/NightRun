@@ -2,7 +2,7 @@
 //! ring buffers, auto-restart support, and automatic linking to live listening ports.
 use crate::model::{
     DevServiceConfig, DevServiceState, LogStream, PortEntry, PortSnapshot, ServiceColor,
-    ServiceLogLine, ServiceRunner,
+    ServiceIcon, ServiceLogLine, ServiceRunner,
 };
 use crate::tree;
 use chrono::Local;
@@ -170,6 +170,7 @@ pub struct ServiceRun {
     pub working_dir: String,
     pub runner: ServiceRunner,
     pub color: ServiceColor,
+    pub icon: ServiceIcon,
     pub pinned: bool,
     pub runtime: ServiceRuntime,
 }
@@ -407,6 +408,7 @@ impl ServiceManager {
             working_dir: cfg.working_dir.clone(),
             runner: effective_runner(cfg),
             color: cfg.color,
+            icon: cfg.icon,
             pinned: false,
             runtime: rt,
         });
@@ -440,6 +442,7 @@ impl ServiceManager {
             run.working_dir = cfg.working_dir.clone();
             run.runner = effective_runner(cfg);
             run.color = cfg.color;
+            run.icon = cfg.icon;
             run.runtime
                 .push_log(LogStream::System, "↻ Restarting instance…");
             spawn_into_runtime(&mut run.runtime, cfg)
@@ -526,6 +529,12 @@ impl ServiceManager {
     pub fn set_run_color(&mut self, run_id: u64, color: ServiceColor) {
         if let Some(run) = self.runs.iter_mut().find(|r| r.run_id == run_id) {
             run.color = color;
+        }
+    }
+
+    pub fn set_run_icon(&mut self, run_id: u64, icon: ServiceIcon) {
+        if let Some(run) = self.runs.iter_mut().find(|r| r.run_id == run_id) {
+            run.icon = icon;
         }
     }
 
