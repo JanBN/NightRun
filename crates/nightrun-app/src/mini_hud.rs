@@ -41,6 +41,21 @@ pub struct MiniHudState {
     pub hover_left_at: Option<Instant>,
     pub last_applied_size: Option<[f32; 2]>,
     pub was_dragging: bool,
+    /// Remembered top-left logical position of the collapsed pill so expanding
+    /// near a screen edge can open inward and collapsing restores the exact spot.
+    pub collapsed_pos: Option<Pos2>,
+    /// Remembered collapsed pill size in logical points.
+    pub collapsed_size: Option<[f32; 2]>,
+    /// Whether the expanded HUD is anchored to the right/bottom edge of the pill.
+    pub anchor_right: bool,
+    pub anchor_bottom: bool,
+    /// Last outer position explicitly sent via `ViewportCommand::OuterPosition`.
+    pub last_applied_pos: Option<Pos2>,
+    /// Suppress hover-expand briefly after collapsing from an unpinned header drag.
+    pub drag_suppress_until: Option<Instant>,
+    /// Set when an unpinned expanded header drag requests collapsing to the pill
+    /// under the cursor and immediately starting a native window drag.
+    pub collapsed_drag_pending: bool,
 }
 
 impl MiniHudState {
@@ -50,6 +65,140 @@ impl MiniHudState {
         self.hover_left_at = None;
         self.last_applied_size = Some(MINI_HUD_ICON_SIZE);
         self.was_dragging = false;
+        self.collapsed_pos = None;
+        self.collapsed_size = None;
+        self.anchor_right = false;
+        self.anchor_bottom = false;
+        self.last_applied_pos = None;
+        self.drag_suppress_until = None;
+        self.collapsed_drag_pending = false;
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct RectW {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct MonitorInfo {
+        pub cb_size: u32,
+        pub rc_monitor: RectW,
+        pub rc_work: RectW,
+        pub dw_flags: u32,
+    }
+
+    pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn GetCursorPos(lp_point: *mut Point) -> i32;
+        pub fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+        pub fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    }
+}
+
+fn cursor_pos_logical(ctx: &egui::Context) -> Option<Pos2> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut pt = win32::Point::default();
+        let ok = unsafe { win32::GetCursorPos(&raw mut pt) };
+        if ok != 0 {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            return Some(pos2(pt.x as f32 / ppp, pt.y as f32 / ppp));
+        }
+    }
+    let _ = ctx;
+    None
+}
+
+/// Returns the monitor work area (excluding taskbar) in logical points for the
+/// monitor nearest to `ref_pos`. Falls back to egui's `monitor_size` if unavailable.
+fn monitor_work_area_logical(ref_pos: Pos2, ctx: &egui::Context) -> Option<Rect> {
+    #[cfg(target_os = "windows")]
+    {
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let pt = win32::Point {
+            x: (ref_pos.x * ppp).round() as i32,
+            y: (ref_pos.y * ppp).round() as i32,
+        };
+        let hmon = unsafe { win32::MonitorFromPoint(pt, win32::MONITOR_DEFAULTTONEAREST) };
+        if hmon != 0 {
+            let mut info = win32::MonitorInfo {
+                cb_size: std::mem::size_of::<win32::MonitorInfo>() as u32,
+                rc_monitor: win32::RectW::default(),
+                rc_work: win32::RectW::default(),
+                dw_flags: 0,
+            };
+            if unsafe { win32::GetMonitorInfoW(hmon, &raw mut info) } != 0 {
+                let r = info.rc_work;
+                return Some(Rect::from_min_max(
+                    pos2(r.left as f32 / ppp, r.top as f32 / ppp),
+                    pos2(r.right as f32 / ppp, r.bottom as f32 / ppp),
+                ));
+            }
+        }
+    }
+    let _ = ref_pos;
+    ctx.input(|i| i.viewport().monitor_size)
+        .map(|sz| Rect::from_min_size(Pos2::ZERO, sz))
+}
+
+/// Places the expanded HUD relative to the collapsed pill so that it opens
+/// to the left when near the right edge and upward when near the bottom edge.
+fn place_expanded(
+    pill_pos: Pos2,
+    pill_size: [f32; 2],
+    expanded_size: [f32; 2],
+    work_area: Option<Rect>,
+) -> (Pos2, bool, bool) {
+    let pill = Rect::from_min_size(pill_pos, vec2(pill_size[0], pill_size[1]));
+    let w = expanded_size[0];
+    let h = expanded_size[1];
+
+    let mut x = pill.left();
+    let mut y = pill.top();
+    let mut anchor_right = false;
+    let mut anchor_bottom = false;
+
+    if let Some(area) = work_area {
+        if x + w > area.right() {
+            x = pill.right() - w;
+            anchor_right = true;
+        }
+        if y + h > area.bottom() {
+            y = pill.bottom() - h;
+            anchor_bottom = true;
+        }
+        x = x.clamp(area.left(), (area.right() - w).max(area.left()));
+        y = y.clamp(area.top(), (area.bottom() - h).max(area.top()));
+    }
+
+    (pos2(x, y), anchor_right, anchor_bottom)
+}
+
+fn clamp_pos_to_work_area(pos: Pos2, size: [f32; 2], work_area: Option<Rect>) -> Pos2 {
+    if let Some(area) = work_area {
+        pos2(
+            pos.x.clamp(area.left(), (area.right() - size[0]).max(area.left())),
+            pos.y.clamp(area.top(), (area.bottom() - size[1]).max(area.top())),
+        )
+    } else {
+        pos
     }
 }
 
@@ -366,6 +515,34 @@ pub fn show(
         ctx.request_repaint_after(Duration::from_millis(33));
     }
 
+    let target_collapsed = collapsed_size(active_rows.len());
+    let target_expanded = expanded_size(rows.len());
+    let was_expanded = state.expanded;
+    let outer_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+
+    // Track the current resting position of the pill (when collapsed) or
+    // re-derive it if the user dragged a pinned expanded HUD to a new spot.
+    if !was_expanded {
+        if let Some(pos) = outer_pos {
+            state.collapsed_pos = Some(pos);
+            state.collapsed_size = Some(target_collapsed);
+        }
+    } else if let Some(pos) = outer_pos {
+        let moved = state
+            .last_applied_pos
+            .is_some_and(|last| (pos.x - last.x).abs() > 1.5 || (pos.y - last.y).abs() > 1.5);
+        if moved {
+            let ew = state.last_applied_size.map(|s| s[0]).unwrap_or(target_expanded[0]);
+            let eh = state.last_applied_size.map(|s| s[1]).unwrap_or(target_expanded[1]);
+            let cw = state.collapsed_size.map(|s| s[0]).unwrap_or(target_collapsed[0]);
+            let ch = state.collapsed_size.map(|s| s[1]).unwrap_or(target_collapsed[1]);
+            let px = if state.anchor_right { pos.x + ew - cw } else { pos.x };
+            let py = if state.anchor_bottom { pos.y + eh - ch } else { pos.y };
+            state.collapsed_pos = Some(pos2(px, py));
+            state.last_applied_pos = Some(pos);
+        }
+    }
+
     if !state.expanded {
         show_collapsed(
             ui,
@@ -390,15 +567,85 @@ pub fn show(
         );
     }
 
-    // Apply viewport resize only when target size actually changed.
-    let target = if state.expanded {
-        expanded_size(rows.len())
-    } else {
-        collapsed_size(active_rows.len())
-    };
-    if state.last_applied_size != Some(target) {
+    // Apply viewport resize & smart edge-aware placement.
+    if state.collapsed_drag_pending {
+        state.collapsed_drag_pending = false;
+        let target = target_collapsed;
+        let cursor = cursor_pos_logical(&ctx);
+        let raw_pos = if let Some(c) = cursor {
+            pos2(c.x - target[0] * 0.5, c.y - target[1] * 0.5)
+        } else if let Some(pos) = outer_pos {
+            pos
+        } else {
+            Pos2::ZERO
+        };
+        let work_area = monitor_work_area_logical(
+            cursor.unwrap_or(pos2(raw_pos.x + target[0] * 0.5, raw_pos.y + target[1] * 0.5)),
+            &ctx,
+        );
+        let pill_pos = clamp_pos_to_work_area(raw_pos, target, work_area);
+        state.collapsed_pos = Some(pill_pos);
+        state.collapsed_size = Some(target);
         state.last_applied_size = Some(target);
+        state.last_applied_pos = Some(pill_pos);
+        state.anchor_right = false;
+        state.anchor_bottom = false;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(target[0], target[1])));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pill_pos));
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        ctx.request_repaint();
+    } else if state.expanded && (!was_expanded || state.last_applied_size != Some(target_expanded)) {
+        if let Some(pill_pos) = state.collapsed_pos.or(outer_pos) {
+            let pill_sz = state.collapsed_size.unwrap_or(target_collapsed);
+            let work_area = monitor_work_area_logical(
+                pos2(pill_pos.x + pill_sz[0] * 0.5, pill_pos.y + pill_sz[1] * 0.5),
+                &ctx,
+            );
+            let (new_pos, anchor_right, anchor_bottom) =
+                place_expanded(pill_pos, pill_sz, target_expanded, work_area);
+            state.anchor_right = anchor_right;
+            state.anchor_bottom = anchor_bottom;
+            state.last_applied_pos = Some(new_pos);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(new_pos));
+        }
+        state.last_applied_size = Some(target_expanded);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+            target_expanded[0],
+            target_expanded[1],
+        )));
+    } else if !state.expanded && was_expanded {
+        state.last_applied_size = Some(target_collapsed);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+            target_collapsed[0],
+            target_collapsed[1],
+        )));
+        if let Some(pill_pos) = state.collapsed_pos {
+            state.last_applied_pos = Some(pill_pos);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pill_pos));
+        }
+    } else if !state.expanded && state.last_applied_size != Some(target_collapsed) {
+        let old_sz = state.last_applied_size.unwrap_or(target_collapsed);
+        if let Some(pos) = outer_pos {
+            let work_area = monitor_work_area_logical(
+                pos2(pos.x + old_sz[0] * 0.5, pos.y + old_sz[1] * 0.5),
+                &ctx,
+            );
+            if let Some(area) = work_area
+                && pos.x + target_collapsed[0] > area.right()
+            {
+                let new_x = (pos.x + old_sz[0] - target_collapsed[0]).max(area.left());
+                let new_pos = pos2(new_x, pos.y);
+                state.collapsed_pos = Some(new_pos);
+                state.last_applied_pos = Some(new_pos);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(new_pos));
+            }
+        }
+        state.collapsed_size = Some(target_collapsed);
+        state.last_applied_size = Some(target_collapsed);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+            target_collapsed[0],
+            target_collapsed[1],
+        )));
     }
 }
 
@@ -553,12 +800,28 @@ fn show_collapsed(
                 }
             });
 
+            // Clear drag suppression once the native drag ends and mouse button is up.
+            let any_down = ctx.input(|i| i.pointer.any_down());
+            let suppress_active = if let Some(until) = state.drag_suppress_until {
+                if any_down || Instant::now() < until {
+                    true
+                } else {
+                    state.drag_suppress_until = None;
+                    state.was_dragging = false;
+                    false
+                }
+            } else {
+                false
+            };
+
             // Click pins open; hover expands temporarily.
             if resp.clicked() {
                 state.expanded = true;
                 state.pinned_open = true;
                 state.hover_left_at = None;
-            } else if resp.hovered() && !resp.dragged() && !state.was_dragging {
+                state.was_dragging = false;
+                state.drag_suppress_until = None;
+            } else if resp.hovered() && !resp.dragged() && !state.was_dragging && !suppress_active {
                 state.expanded = true;
                 state.pinned_open = false;
                 state.hover_left_at = None;
@@ -725,7 +988,18 @@ fn show_expanded(
                     Sense::drag(),
                 );
                 if drag_resp.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    if !state.pinned_open {
+                        // Collapse to the small pill under the cursor so the user
+                        // can position it precisely into screen corners.
+                        state.expanded = false;
+                        state.hover_left_at = None;
+                        state.was_dragging = true;
+                        state.drag_suppress_until =
+                            Some(Instant::now() + Duration::from_millis(350));
+                        state.collapsed_drag_pending = true;
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
                 }
             }
 
