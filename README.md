@@ -1,4 +1,4 @@
-# NightPorts
+# NightRun
 
 A blazingly fast, native Windows desktop **Developer Process & Port Manager** built with Rust and `egui`/`eframe` in the visual style of NightDB.
 
@@ -15,7 +15,7 @@ A blazingly fast, native Windows desktop **Developer Process & Port Manager** bu
 ## Build & Run
 
 ```bat
-.\build.bat          :: bumps patch version and outputs dist\NightPorts.exe
+.\build.bat          :: bumps patch version and outputs dist\NightRun.exe
 .\build_no_bump.bat  :: builds without bumping version
 ```
 
@@ -27,4 +27,4 @@ cargo test
 
 ## Configuration
 
-Settings, saved dev services, pinned ports, and installed VS Code themes live under `%APPDATA%\NightPorts`. Set `NIGHTPORTS_CONFIG_DIR` to override the directory (e.g., for portable usage or tests).
+Settings, saved dev services, pinned ports, and installed VS Code themes live under `%APPDATA%\NightRun`. Set `NIGHTRUN_CONFIG_DIR` to override the directory (e.g., for portable usage or tests).

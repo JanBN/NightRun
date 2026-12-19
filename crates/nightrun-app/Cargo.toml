@@ -1,0 +1,23 @@
+[package]
+name = "nightrun-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["default-formats"] }
+nightrun-core = { path = "../nightrun-core" }
+portable-pty = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
+rfd = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes", "default-themes"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+vt100 = "0.18"
+zip.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }

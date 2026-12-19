@@ -2204,14 +2204,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "nightports-app"
-version = "0.1.25"
+name = "nightrun-app"
+version = "0.1.26"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
  "image",
- "nightports-core",
+ "nightrun-core",
  "portable-pty",
  "pulldown-cmark",
  "rfd",
@@ -2225,8 +2225,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "nightports-core"
-version = "0.1.25"
+name = "nightrun-core"
+version = "0.1.26"
 dependencies = [
  "chrono",
  "serde",

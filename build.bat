@@ -1,5 +1,5 @@
 @echo off
-rem Builds the release version and puts it into dist\NightPorts.exe
+rem Builds the release version and puts it into dist\NightRun.exe
 rem Usage: build.bat [patch^|minor^|major^|nobump] [nopause]
 rem The version in Cargo.toml is raised first (patch by default) and put back if the build fails.
 setlocal
@@ -17,29 +17,29 @@ if errorlevel 1 (
     goto :fail
 )
 
-copy /y Cargo.toml "%TEMP%\nightports-Cargo.toml.bak" >nul
-if exist Cargo.lock copy /y Cargo.lock "%TEMP%\nightports-Cargo.lock.bak" >nul
+copy /y Cargo.toml "%TEMP%\nightrun-Cargo.toml.bak" >nul
+if exist Cargo.lock copy /y Cargo.lock "%TEMP%\nightrun-Cargo.lock.bak" >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\bump-version.ps1 %BUMP%
 if errorlevel 1 goto :fail
 
-cargo build --release -p nightports-app
+cargo build --release -p nightrun-app
 if errorlevel 1 goto :restore
 
 if not exist dist mkdir dist
-copy /y target\release\nightports-app.exe dist\NightPorts.exe >nul
+copy /y target\release\nightrun-app.exe dist\NightRun.exe >nul
 if errorlevel 1 (
-    echo ERROR: could not overwrite dist\NightPorts.exe - close the running NightPorts and try again.
+    echo ERROR: could not overwrite dist\NightRun.exe - close the running NightRun and try again.
     goto :restore
 )
 
 echo.
-echo DONE: %~dp0dist\NightPorts.exe
+echo DONE: %~dp0dist\NightRun.exe
 if not defined NOPAUSE pause
 exit /b 0
 
 :restore
-copy /y "%TEMP%\nightports-Cargo.toml.bak" Cargo.toml >nul
-if exist "%TEMP%\nightports-Cargo.lock.bak" copy /y "%TEMP%\nightports-Cargo.lock.bak" Cargo.lock >nul
+copy /y "%TEMP%\nightrun-Cargo.toml.bak" Cargo.toml >nul
+if exist "%TEMP%\nightrun-Cargo.lock.bak" copy /y "%TEMP%\nightrun-Cargo.lock.bak" Cargo.lock >nul
 
 :fail
 echo.
