@@ -1,5 +1,5 @@
 //! Load Windows system fonts at runtime, keeping egui's built-ins as fallback.
-use egui::{FontData, FontDefinitions, FontFamily};
+use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 use std::sync::Arc;
 
 const SEMIBOLD: &str = "semibold";
@@ -15,19 +15,29 @@ pub fn install(ctx: &egui::Context) {
         .unwrap_or_else(|| "C:\\Windows".into())
         .join("Fonts");
 
-    let mut load = |name: &str, file: &str| -> bool {
+    let mut load = |name: &str, file: &str, tweak: FontTweak| -> bool {
         let Ok(bytes) = std::fs::read(dir.join(file)) else {
             return false;
         };
-        fonts
-            .font_data
-            .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.to_owned(),
+            Arc::new(FontData::from_owned(bytes).tweak(tweak)),
+        );
         true
     };
-    let ui = load("segoe", "segoeui.ttf");
-    let bold = load("segoe-semibold", "seguisb.ttf");
-    let symbols = load("segoe-symbol", "seguisym.ttf");
-    let mono = load("consolas", "consola.ttf");
+    let ui = load("segoe", "segoeui.ttf", FontTweak::default());
+    let bold = load("segoe-semibold", "seguisb.ttf", FontTweak::default());
+    let symbols = load("segoe-symbol", "seguisym.ttf", FontTweak::default());
+    // Consolas's hhea ascent sits ~0.18em higher than Segoe UI's winAscent baseline;
+    // shifting it down aligns monospace text with proportional UI labels and badges.
+    let mono = load(
+        "consolas",
+        "consola.ttf",
+        FontTweak {
+            y_offset_factor: 0.18,
+            ..Default::default()
+        },
+    );
 
     let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
     if ui {

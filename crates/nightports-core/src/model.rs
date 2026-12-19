@@ -635,7 +635,10 @@ pub struct DevServiceConfig {
     pub color: ServiceColor,
     pub icon: ServiceIcon,
     pub runner: ServiceRunner,
+    /// Pinned to the top of the services list.
     pub pinned: bool,
+    /// Listed in the Mini-HUD (even when stopped).
+    pub hud: bool,
     pub notes: String,
 }
 
@@ -653,6 +656,7 @@ impl Default for DevServiceConfig {
             icon: ServiceIcon::None,
             runner: ServiceRunner::Auto,
             pinned: false,
+            hud: false,
             notes: String::new(),
         }
     }
@@ -820,6 +824,7 @@ pub struct ServiceViewConfig {
     pub running_only: bool,
     pub errors_only: bool,
     pub runner_filter: Option<ServiceRunner>,
+    pub search: String,
     pub collapsed_groups: HashSet<String>,
     pub group_order: Vec<String>,
     pub group_meta: HashMap<String, ServiceGroupMeta>,
@@ -846,6 +851,7 @@ impl Default for ServiceViewConfig {
             running_only: false,
             errors_only: false,
             runner_filter: None,
+            search: String::new(),
             collapsed_groups: HashSet::new(),
             group_order: Vec::new(),
             group_meta: HashMap::new(),

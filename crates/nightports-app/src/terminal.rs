@@ -97,6 +97,62 @@ fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v.max(1)).unwrap()
 }
 
+/// Reply to VT100/ConPTY device queries (`\x1b[6n`, `\x1b[5n`, `\x1b[c`, `\x1b[0c`).
+/// Without responding to `\x1b[6n`, Windows ConPTY blocks output indefinitely!
+fn respond_to_terminal_queries(
+    tail: &mut Vec<u8>,
+    chunk: &[u8],
+    cursor_pos: (u16, u16),
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+) {
+    let tail_len = tail.len();
+    let mut combined = Vec::with_capacity(tail_len + chunk.len());
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(chunk);
+
+    let mut replies: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i + 2 < combined.len() {
+        if combined[i] == 0x1b && combined[i + 1] == b'[' {
+            let rest = &combined[i + 2..];
+            if rest.starts_with(b"6n") && i + 4 > tail_len {
+                replies.push(format!("\x1b[{};{}R", cursor_pos.0 + 1, cursor_pos.1 + 1).into_bytes());
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"5n") && i + 4 > tail_len {
+                replies.push(b"\x1b[0n".to_vec());
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"0c") && i + 4 > tail_len {
+                replies.push(b"\x1b[?62;c".to_vec());
+                i += 4;
+                continue;
+            }
+            if rest.starts_with(b"c") && i + 3 > tail_len {
+                replies.push(b"\x1b[?62;c".to_vec());
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    tail.clear();
+    let keep = combined.len().min(8);
+    tail.extend_from_slice(&combined[combined.len() - keep..]);
+
+    if !replies.is_empty()
+        && let Ok(mut w) = writer.lock()
+    {
+        for r in replies {
+            let _ = w.write_all(&r);
+        }
+        let _ = w.flush();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CellPos {
     row: u16,
@@ -112,7 +168,7 @@ pub struct TerminalSession {
     pub working_dir: String,
     parser: Arc<Mutex<vt100::Parser>>,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     cols: u16,
     rows: u16,
@@ -162,10 +218,11 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("Failed to clone PTY reader: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("Failed to open PTY writer: {e}"))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|e| format!("Failed to open PTY writer: {e}"))?,
+        ));
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
             nz(DEFAULT_ROWS),
@@ -175,18 +232,25 @@ impl TerminalSession {
         let exited = Arc::new(AtomicBool::new(false));
 
         let parser_bg = Arc::clone(&parser);
+        let writer_bg = Arc::clone(&writer);
         let exited_bg = Arc::clone(&exited);
         let ctx_bg = ctx.clone();
 
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut tail: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Ok(mut p) = parser_bg.lock() {
-                            p.process(&buf[..n]);
-                        }
+                        let chunk = &buf[..n];
+                        let cursor_pos = if let Ok(mut p) = parser_bg.lock() {
+                            p.process(chunk);
+                            p.screen().cursor_position()
+                        } else {
+                            (0, 0)
+                        };
+                        respond_to_terminal_queries(&mut tail, chunk, cursor_pos, &writer_bg);
                         ctx_bg.request_repaint();
                     }
                     Err(_) => break,
@@ -238,8 +302,10 @@ impl TerminalSession {
         if !self.is_alive() || bytes.is_empty() {
             return;
         }
-        if self.writer.write_all(bytes).is_ok() {
-            let _ = self.writer.flush();
+        if let Ok(mut w) = self.writer.lock()
+            && w.write_all(bytes).is_ok()
+        {
+            let _ = w.flush();
         }
         if let Ok(mut p) = self.parser.lock() {
             p.screen_mut().set_scrollback(0);
@@ -772,9 +838,14 @@ pub fn render_drawer(
     let term_id = ui.make_persistent_id(("embedded-term", service_id));
     let pad_x = 8.0;
     let pad_y = 6.0;
-    let (outer_rect, resp) = ui.allocate_exact_size(
+    let (outer_rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), body_h),
-        Sense::click_and_drag(),
+        Sense::hover(),
+    );
+    let resp = ui.interact(
+        outer_rect,
+        term_id,
+        Sense::click_and_drag().union(Sense::focusable_noninteractive()),
     );
     ui.painter().rect_filled(outer_rect, 0.0, term_bg);
 
@@ -1172,5 +1243,87 @@ pub fn effective_drawer_height(mgr: &TerminalManager, avail_h: f32) -> f32 {
     } else {
         mgr.height
             .clamp(MIN_DRAWER_H, (avail_h - 100.0).max(MIN_DRAWER_H))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pty_cmd_produces_output_and_echoes() {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.cwd(std::env::current_dir().unwrap());
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("reader");
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().expect("writer")));
+        let writer_bg = Arc::clone(&writer);
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            nz(24),
+            nz(80),
+            SCROLLBACK_LINES,
+        )));
+        let parser_bg = Arc::clone(&parser);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut tail = Vec::new();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        let cursor_pos = {
+                            let mut p = parser_bg.lock().unwrap();
+                            p.process(chunk);
+                            p.screen().cursor_position()
+                        };
+                        respond_to_terminal_queries(&mut tail, chunk, cursor_pos, &writer_bg);
+                        let _ = tx.send(chunk.to_vec());
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut collected = Vec::new();
+        let start = Instant::now();
+        let mut sent = false;
+        while start.elapsed() < Duration::from_secs(4) {
+            if !sent && start.elapsed() > Duration::from_millis(600) {
+                let mut w = writer.lock().unwrap();
+                w.write_all(b"echo NP_TEST_OK\r").unwrap();
+                w.flush().unwrap();
+                sent = true;
+            }
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
+                collected.extend_from_slice(&chunk);
+                if parser.lock().unwrap().screen().contents().contains("NP_TEST_OK") {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let screen_text = parser.lock().unwrap().screen().contents();
+        assert!(
+            screen_text.contains("NP_TEST_OK"),
+            "expected cmd output to contain NP_TEST_OK, got {} raw bytes; screen:\n{}",
+            collected.len(),
+            screen_text
+        );
     }
 }

@@ -80,10 +80,13 @@ pub struct ServiceRuntime {
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub started_at: Option<Instant>,
+    pub ended_at: Option<Instant>,
     pub restart_at: Option<Instant>,
     pub logs: Arc<Mutex<VecDeque<ServiceLogLine>>>,
     pub counters: Arc<LogCounters>,
     child: Option<Child>,
+    descendant_pids: HashSet<u32>,
+    active_streams: Arc<AtomicUsize>,
     manual_stop: bool,
 }
 
@@ -94,10 +97,13 @@ impl Default for ServiceRuntime {
             pid: None,
             exit_code: None,
             started_at: None,
+            ended_at: None,
             restart_at: None,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
             counters: Arc::new(LogCounters::default()),
             child: None,
+            descendant_pids: HashSet::new(),
+            active_streams: Arc::new(AtomicUsize::new(0)),
             manual_stop: false,
         }
     }
@@ -146,15 +152,33 @@ impl ServiceRuntime {
         !self.state.is_active()
     }
 
-    pub fn uptime_display(&self) -> Option<String> {
+    pub fn elapsed(&self) -> Option<Duration> {
         let started = self.started_at?;
-        let secs = started.elapsed().as_secs();
+        let end = self.ended_at.unwrap_or_else(Instant::now);
+        Some(end.saturating_duration_since(started))
+    }
+
+    pub fn uptime_display(&self) -> Option<String> {
+        let secs = self.elapsed()?.as_secs();
         Some(if secs < 60 {
             format!("{secs}s")
         } else if secs < 3600 {
             format!("{}m {:02}s", secs / 60, secs % 60)
         } else {
             format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+        })
+    }
+
+    /// Compact stopwatch format for service tabs: `0:05`, `12:34`, `1:02:05`.
+    pub fn timer_display(&self) -> Option<String> {
+        let secs = self.elapsed()?.as_secs();
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        Some(if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m}:{s:02}")
         })
     }
 }
@@ -218,6 +242,33 @@ impl Default for ServiceManager {
     }
 }
 
+struct StreamGuard(Arc<AtomicUsize>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    stream: LogStream,
+    logs: Arc<Mutex<VecDeque<ServiceLogLine>>>,
+    counters: Arc<LogCounters>,
+    active_streams: &Arc<AtomicUsize>,
+) {
+    active_streams.fetch_add(1, Ordering::Release);
+    let guard_counter = Arc::clone(active_streams);
+    thread::spawn(move || {
+        let _guard = StreamGuard(guard_counter);
+        let reader = BufReader::new(reader);
+        for line in reader.lines().map_while(Result::ok) {
+            counters.record(stream, &line);
+            push_log_line(&logs, stream, line);
+        }
+    });
+}
+
 fn spawn_into_runtime(rt: &mut ServiceRuntime, cfg: &DevServiceConfig) -> Result<(), String> {
     let mut cmd = build_command(&cfg.command, &cfg.working_dir, cfg.runner);
     cmd.stdout(Stdio::piped())
@@ -228,8 +279,11 @@ fn spawn_into_runtime(rt: &mut ServiceRuntime, cfg: &DevServiceConfig) -> Result
         Ok(mut child) => {
             let pid = child.id();
             rt.pid = Some(pid);
+            rt.descendant_pids.clear();
+            rt.active_streams = Arc::new(AtomicUsize::new(0));
             rt.exit_code = None;
             rt.started_at = Some(Instant::now());
+            rt.ended_at = None;
             rt.restart_at = None;
             rt.manual_stop = false;
             rt.state = DevServiceState::Running;
@@ -239,26 +293,22 @@ fn spawn_into_runtime(rt: &mut ServiceRuntime, cfg: &DevServiceConfig) -> Result
             );
 
             if let Some(stdout) = child.stdout.take() {
-                let logs = Arc::clone(&rt.logs);
-                let counters = Arc::clone(&rt.counters);
-                thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        counters.record(LogStream::Stdout, &line);
-                        push_log_line(&logs, LogStream::Stdout, line);
-                    }
-                });
+                spawn_stream_reader(
+                    stdout,
+                    LogStream::Stdout,
+                    Arc::clone(&rt.logs),
+                    Arc::clone(&rt.counters),
+                    &rt.active_streams,
+                );
             }
             if let Some(stderr) = child.stderr.take() {
-                let logs = Arc::clone(&rt.logs);
-                let counters = Arc::clone(&rt.counters);
-                thread::spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        counters.record(LogStream::Stderr, &line);
-                        push_log_line(&logs, LogStream::Stderr, line);
-                    }
-                });
+                spawn_stream_reader(
+                    stderr,
+                    LogStream::Stderr,
+                    Arc::clone(&rt.logs),
+                    Arc::clone(&rt.counters),
+                    &rt.active_streams,
+                );
             }
             rt.child = Some(child);
             Ok(())
@@ -271,12 +321,50 @@ fn spawn_into_runtime(rt: &mut ServiceRuntime, cfg: &DevServiceConfig) -> Result
     }
 }
 
+fn refresh_descendants(rt: &mut ServiceRuntime, processes: &HashMap<u32, crate::model::ProcessInfo>) {
+    if processes.is_empty() {
+        return;
+    }
+    rt.descendant_pids
+        .retain(|pid| processes.contains_key(pid));
+
+    let mut seeds: Vec<u32> = rt.descendant_pids.iter().copied().collect();
+    if let Some(root_pid) = rt.pid {
+        // Only walk from `root_pid` if the direct child is still alive OR `root_pid`
+        // hasn't been reused by an unrelated OS process.
+        if rt.child.is_some() || !processes.contains_key(&root_pid) {
+            seeds.push(root_pid);
+        }
+    }
+    for seed in seeds {
+        for (desc_pid, _) in tree::descendants_with_depth(seed, processes) {
+            rt.descendant_pids.insert(desc_pid);
+        }
+    }
+}
+
 fn stop_runtime(rt: &mut ServiceRuntime, snapshot: &PortSnapshot) {
     rt.manual_stop = true;
     rt.restart_at = None;
+    let live_procs = crate::scanner::snapshot_process_list();
+    let procs = if live_procs.is_empty() {
+        &snapshot.processes
+    } else {
+        &live_procs
+    };
+    refresh_descendants(rt, procs);
+    for dpid in rt.descendant_pids.drain() {
+        let _ = tree::kill_process_tree(dpid, procs);
+    }
     if let Some(pid) = rt.pid {
-        // Kill full process tree so child dev servers (e.g. npm -> node -> vite) exit cleanly.
-        let _ = tree::kill_process_tree(pid, &snapshot.processes);
+        if rt.child.is_some() {
+            // Kill full process tree so child dev servers (e.g. npm -> node -> vite) exit cleanly.
+            let _ = tree::kill_process_tree(pid, procs);
+        } else if !procs.contains_key(&pid) {
+            for (desc_pid, _) in tree::descendants_with_depth(pid, procs) {
+                let _ = tree::kill_process_tree(desc_pid, procs);
+            }
+        }
     }
     if let Some(mut child) = rt.child.take() {
         let _ = child.kill();
@@ -286,7 +374,9 @@ fn stop_runtime(rt: &mut ServiceRuntime, snapshot: &PortSnapshot) {
         rt.push_log(LogStream::System, "■ Stopped by user.");
     }
     rt.pid = None;
-    rt.started_at = None;
+    if rt.started_at.is_some() && rt.ended_at.is_none() {
+        rt.ended_at = Some(Instant::now());
+    }
     rt.state = DevServiceState::Stopped;
 }
 
@@ -419,8 +509,29 @@ impl ServiceManager {
         }
     }
 
+    /// Reuse the most recent stopped/crashed tab for `cfg` if one exists;
+    /// otherwise open a new run tab (including when all existing tabs are still active).
+    pub fn start_or_reuse_run(
+        &mut self,
+        cfg: &DevServiceConfig,
+        snapshot: &PortSnapshot,
+    ) -> Result<u64, String> {
+        if let Some(run_id) = self
+            .runs
+            .iter()
+            .rev()
+            .find(|r| r.service_id == cfg.id && !r.is_active())
+            .map(|r| r.run_id)
+        {
+            self.restart_run(run_id, cfg, snapshot).map(|()| run_id)
+        } else {
+            self.start_new_run(cfg)
+        }
+    }
+
     pub fn start(&mut self, cfg: &DevServiceConfig) -> Result<(), String> {
-        self.start_new_run(cfg).map(|_| ())
+        self.start_or_reuse_run(cfg, &PortSnapshot::default())
+            .map(|_| ())
     }
 
     pub fn stop_run(&mut self, run_id: u64, snapshot: &PortSnapshot) {
@@ -459,9 +570,35 @@ impl ServiceManager {
         }
     }
 
+    /// Stop any active runs for `cfg.id` and restart in the most recent tab (or open one if none).
+    pub fn restart_latest_run(
+        &mut self,
+        cfg: &DevServiceConfig,
+        snapshot: &PortSnapshot,
+    ) -> Result<u64, String> {
+        let target_run_id = self
+            .runs
+            .iter()
+            .rev()
+            .find(|r| r.service_id == cfg.id && r.is_active())
+            .or_else(|| self.runs.iter().rev().find(|r| r.service_id == cfg.id))
+            .map(|r| r.run_id);
+
+        if let Some(target_id) = target_run_id {
+            for run in &mut self.runs {
+                if run.service_id == cfg.id && run.run_id != target_id && run.is_active() {
+                    stop_runtime(&mut run.runtime, snapshot);
+                }
+            }
+            self.restart_run(target_id, cfg, snapshot)
+                .map(|()| target_id)
+        } else {
+            self.start_new_run(cfg)
+        }
+    }
+
     pub fn restart(&mut self, cfg: &DevServiceConfig, snapshot: &PortSnapshot) -> Result<(), String> {
-        self.stop(&cfg.id, snapshot);
-        self.start_new_run(cfg).map(|_| ())
+        self.restart_latest_run(cfg, snapshot).map(|_| ())
     }
 
     pub fn close_run(&mut self, run_id: u64, snapshot: &PortSnapshot) {
@@ -625,53 +762,75 @@ impl ServiceManager {
     }
 
     /// Poll child processes for exit and trigger scheduled auto-restarts.
+    /// Keeps a run active while descendant processes or stdio streams are still alive
+    /// (e.g. when a `.bat` launcher exits after spawning a background server).
     /// Returns `true` if any state changed.
-    pub fn poll(&mut self, services: &[DevServiceConfig]) -> bool {
+    pub fn poll(&mut self, services: &[DevServiceConfig], snapshot: &PortSnapshot) -> bool {
         let cfg_map: HashMap<&str, &DevServiceConfig> =
             services.iter().map(|s| (s.id.as_str(), s)).collect();
         let mut to_restart: Vec<(u64, DevServiceConfig)> = Vec::new();
         let mut changed = false;
 
+        fn finalize_exit(rt: &mut ServiceRuntime, auto_restart: bool) {
+            rt.pid = None;
+            rt.descendant_pids.clear();
+            if rt.started_at.is_some() && rt.ended_at.is_none() {
+                rt.ended_at = Some(Instant::now());
+            }
+            let code = rt.exit_code;
+            let code_str = code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+            if rt.manual_stop {
+                rt.state = DevServiceState::Stopped;
+            } else if auto_restart {
+                rt.state = DevServiceState::Restarting;
+                rt.restart_at = Some(Instant::now() + AUTO_RESTART_DELAY);
+                rt.push_log(
+                    LogStream::System,
+                    format!("↻ Exited (code {code_str}). Auto-restarting in 2s…"),
+                );
+            } else if code == Some(0) {
+                rt.state = DevServiceState::Stopped;
+                rt.push_log(LogStream::System, "✓ Process exited cleanly (code 0).");
+            } else {
+                rt.state = DevServiceState::Crashed;
+                rt.push_log(
+                    LogStream::System,
+                    format!("⚠ Process exited (code {code_str})."),
+                );
+            }
+        }
+
         for run in &mut self.runs {
             let rt = &mut run.runtime;
+            let auto_restart = cfg_map
+                .get(run.service_id.as_str())
+                .is_some_and(|c| c.auto_restart);
+
             if let Some(child) = &mut rt.child {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        let code = status.code();
-                        rt.exit_code = code;
+                        rt.exit_code = status.code();
                         rt.child = None;
-                        rt.pid = None;
-                        rt.started_at = None;
-                        changed = true;
-                        let code_str = code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-                        if rt.manual_stop {
-                            rt.state = DevServiceState::Stopped;
-                        } else if cfg_map
-                            .get(run.service_id.as_str())
-                            .is_some_and(|c| c.auto_restart)
+                        refresh_descendants(rt, &snapshot.processes);
+                        if rt.active_streams.load(Ordering::Acquire) == 0
+                            && rt.descendant_pids.is_empty()
                         {
-                            rt.state = DevServiceState::Restarting;
-                            rt.restart_at = Some(Instant::now() + AUTO_RESTART_DELAY);
-                            rt.push_log(
-                                LogStream::System,
-                                format!("↻ Exited (code {code_str}). Auto-restarting in 2s…"),
-                            );
-                        } else if code == Some(0) {
-                            rt.state = DevServiceState::Stopped;
-                            rt.push_log(
-                                LogStream::System,
-                                "✓ Process exited cleanly (code 0).",
-                            );
-                        } else {
-                            rt.state = DevServiceState::Crashed;
-                            rt.push_log(
-                                LogStream::System,
-                                format!("⚠ Process exited (code {code_str})."),
-                            );
+                            finalize_exit(rt, auto_restart);
+                            changed = true;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        refresh_descendants(rt, &snapshot.processes);
+                    }
                     Err(_) => {}
+                }
+            } else if rt.state == DevServiceState::Running {
+                refresh_descendants(rt, &snapshot.processes);
+                if rt.active_streams.load(Ordering::Acquire) == 0
+                    && rt.descendant_pids.is_empty()
+                {
+                    finalize_exit(rt, auto_restart);
+                    changed = true;
                 }
             } else if rt.state == DevServiceState::Restarting
                 && let Some(when) = rt.restart_at
@@ -714,16 +873,25 @@ pub fn find_live_port<'a>(
         return Some(entry);
     }
 
-    if let Some(pid) = runtime.and_then(|r| r.pid) {
-        let mut owned: HashSet<u32> = HashSet::new();
-        owned.insert(pid);
-        for (desc_pid, _) in tree::descendants_with_depth(pid, &snapshot.processes) {
-            owned.insert(desc_pid);
+    if let Some(rt) = runtime {
+        let mut owned: HashSet<u32> = rt.descendant_pids.iter().copied().collect();
+        if let Some(pid) = rt.pid {
+            owned.insert(pid);
+            for (desc_pid, _) in tree::descendants_with_depth(pid, &snapshot.processes) {
+                owned.insert(desc_pid);
+            }
         }
-        return snapshot
-            .entries
-            .iter()
-            .find(|e| e.state.is_listening() && owned.contains(&e.pid));
+        for dpid in &rt.descendant_pids {
+            for (desc_pid, _) in tree::descendants_with_depth(*dpid, &snapshot.processes) {
+                owned.insert(desc_pid);
+            }
+        }
+        if !owned.is_empty() {
+            return snapshot
+                .entries
+                .iter()
+                .find(|e| e.state.is_listening() && owned.contains(&e.pid));
+        }
     }
     None
 }

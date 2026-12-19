@@ -37,7 +37,10 @@ pub struct RamUiState {
 }
 
 pub enum RamAction {
-    SelectPid(u32),
+    OpenProcessExplorer {
+        label: Option<String>,
+        pids: Vec<u32>,
+    },
     KillPid(u32),
 }
 
@@ -55,7 +58,7 @@ struct RamBucket {
 
 const MAX_TREEMAP_TILES: usize = 24;
 
-fn format_ram(mb: f32) -> String {
+pub fn format_ram(mb: f32) -> String {
     if mb >= 1024.0 {
         format!("{:.2} GB", mb / 1024.0)
     } else if mb >= 10.0 {
@@ -320,6 +323,17 @@ pub fn show(
                 {
                     state.listening_only = !state.listening_only;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::primary_button(ui, Some(Icon::Layers), "Process Explorer")
+                        .on_hover_text("Open Sysinternals-style Process Tree Explorer for all processes")
+                        .clicked()
+                    {
+                        actions.push(RamAction::OpenProcessExplorer {
+                            label: None,
+                            pids: Vec::new(),
+                        });
+                    }
+                });
             });
         });
 
@@ -513,9 +527,10 @@ pub fn show(
                 );
                 if resp.on_hover_text(tip).pointer().clicked() && !*is_other {
                     state.selected_label = Some(bucket.label.clone());
-                    if let Some(&first_pid) = bucket.pids.first() {
-                        actions.push(RamAction::SelectPid(first_pid));
-                    }
+                    actions.push(RamAction::OpenProcessExplorer {
+                        label: Some(bucket.label.clone()),
+                        pids: bucket.pids.clone(),
+                    });
                 }
             }
 
@@ -641,9 +656,10 @@ pub fn show(
 
                         if row_resp.pointer().clicked() {
                             state.selected_label = Some(b.label.clone());
-                            if let Some(&first_pid) = b.pids.first() {
-                                actions.push(RamAction::SelectPid(first_pid));
-                            }
+                            actions.push(RamAction::OpenProcessExplorer {
+                                label: Some(b.label.clone()),
+                                pids: b.pids.clone(),
+                            });
                         }
                     }
                 });

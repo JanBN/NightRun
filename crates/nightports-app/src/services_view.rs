@@ -1,4 +1,4 @@
-//! NightDB-inspired Dev Services workbench: collapsible grouped tree sidebar with
+﻿//! NightDB-inspired Dev Services workbench: collapsible grouped tree sidebar with
 //! search, runner/status filters, custom groups, drag-and-drop, and a live console.
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +28,9 @@ pub enum ServicesAction {
     Duplicate(String),
     Delete(String),
     TogglePin(String),
+    /// Show/hide the service in the Mini-HUD.
+    ToggleHud(String),
+    SetServicesHud { ids: Vec<String>, hud: bool },
     MoveToGroup { id: String, group: String },
     MoveRelative { id: String, target_id: String, after: bool, target_group: Option<String> },
     Start(String),
@@ -155,8 +158,22 @@ pub struct ServicesUiState {
     pub ports_tab_active: bool,
     pub history_tab_open: bool,
     pub history_tab_active: bool,
+    pub ram_tab_open: bool,
+    pub ram_tab_active: bool,
     drag: Option<TreeDrag>,
     tab_drag: Option<u64>,
+    /// Run-tab groups collapsed into a single chip (Chrome-style tab groups).
+    collapsed_run_groups: HashSet<String>,
+    /// Run shown in the right pane when the workbench is split in two.
+    pub split_run_id: Option<u64>,
+    /// Whether the right pane (instead of the left) receives tab clicks.
+    pub split_focus_right: bool,
+    split_ratio: f32,
+    /// Content area of the previous frame (drop zone for "split by drag").
+    last_content_rect: Option<Rect>,
+    /// Services of recently closed run tabs (for Ctrl+Shift+T).
+    pub closed_run_services: Vec<String>,
+    last_tab_focus: Option<(Option<u64>, bool, bool, bool, usize)>,
 }
 
 impl Default for ServicesUiState {
@@ -188,15 +205,26 @@ impl Default for ServicesUiState {
             ports_tab_active: false,
             history_tab_open: false,
             history_tab_active: false,
+            ram_tab_open: false,
+            ram_tab_active: false,
             drag: None,
             tab_drag: None,
+            collapsed_run_groups: HashSet::new(),
+            split_run_id: None,
+            split_focus_right: false,
+            split_ratio: 0.5,
+            last_content_rect: None,
+            closed_run_services: Vec::new(),
+            last_tab_focus: None,
         }
     }
 }
 
 impl ServicesUiState {
     pub fn with_view(view: ServiceViewConfig) -> Self {
+        let search = view.search.clone();
         Self {
+            search,
             view,
             ..Default::default()
         }
@@ -207,6 +235,12 @@ impl ServicesUiState {
         self.group_selection_anchor = None;
         self.selected_services.clear();
         self.service_selection_anchor = None;
+    }
+
+    /// Ctrl+A: select every custom group and every service.
+    pub fn select_all(&mut self, services_list: &[DevServiceConfig]) {
+        self.selected_groups = self.existing_groups(services_list).into_iter().collect();
+        self.selected_services = services_list.iter().map(|s| s.id.clone()).collect();
     }
 
     pub fn has_multi_selection(&self) -> bool {
@@ -283,11 +317,35 @@ fn color_rgb(col: ServiceColor) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+fn layout_single_line_truncated(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
 fn color_swatch_menu_item(ui: &mut Ui, col: ServiceColor, selected: bool) -> egui::Response {
     let c = color_rgb(col);
-    let label = format!("  {}", col.label());
+    let label = format!("     {}", col.label());
     let resp = ui.selectable_label(selected, label);
-    let dot_pos = pos2(resp.rect.left() + 8.0, resp.rect.center().y);
+    let dot_pos = pos2(resp.rect.left() + 9.0, resp.rect.center().y);
     ui.painter().circle_filled(dot_pos, 4.5, c);
     resp
 }
@@ -400,7 +458,7 @@ fn status_pill(ui: &mut Ui, status: DevServiceState, p: &Palette) {
     ui.painter().galley(
         pos2(
             dot_center.x + 8.0,
-            rect.center().y - galley.size().y * 0.5,
+            rect.center().y - galley.size().y * 0.5 - 0.5,
         ),
         galley,
         fg,
@@ -438,7 +496,7 @@ fn live_port_chip(ui: &mut Ui, port: u16, p: &Palette) -> egui::Response {
     ui.painter().circle_filled(dot_c, 2.3, p.added);
 
     let tx = dot_c.x + 6.5;
-    let ty = rect.center().y - galley.size().y * 0.5;
+    let ty = rect.center().y - galley.size().y * 0.5 - 1.0;
     let text_col = if hovered && !dark {
         blend(p.added, Color32::BLACK, 0.25)
     } else if hovered {
@@ -535,12 +593,12 @@ fn header_stop_button(ui: &mut Ui, p: &Palette) -> egui::Response {
     resp
 }
 
-fn header_rerun_button(ui: &mut Ui, p: &Palette) -> egui::Response {
+fn header_play_button(ui: &mut Ui, p: &Palette) -> egui::Response {
     let font = semibold(11.5);
     let fg = Color32::WHITE;
     let galley = ui
         .painter()
-        .layout_no_wrap("Re-run".to_string(), font.clone(), fg);
+        .layout_no_wrap("Play".to_string(), font.clone(), fg);
     let h = 26.0;
     let w = (10.0 + 13.0 + 5.0 + galley.size().x + 12.0).max(74.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -569,7 +627,7 @@ fn header_rerun_button(ui: &mut Ui, p: &Palette) -> egui::Response {
     widgets::paint_icon(
         ui.painter(),
         Rect::from_center_size(pos2(start_x + icon_w * 0.5, rect.center().y), vec2(13.0, 13.0)),
-        Icon::Restart,
+        Icon::Play,
         fg,
     );
     ui.painter().galley(
@@ -581,7 +639,40 @@ fn header_rerun_button(ui: &mut Ui, p: &Palette) -> egui::Response {
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp
+    resp.on_hover_text("Start this service again")
+}
+
+fn header_toggle_icon_btn(
+    ui: &mut Ui,
+    icon: Icon,
+    active: bool,
+    tooltip: &str,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(rect, 4.5, p.accent.gamma_multiply(0.18));
+        ui.painter().rect_stroke(
+            rect,
+            4.5,
+            Stroke::new(1.0, p.accent.gamma_multiply(0.45)),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.5, p.hover);
+    }
+    let fg = if active {
+        p.accent
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.text_dim
+    };
+    widgets::paint_icon(ui.painter(), rect.shrink(5.0), icon, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
 }
 
 fn header_icon_btn(ui: &mut Ui, icon: Icon, tooltip: &str, p: &Palette) -> egui::Response {
@@ -906,7 +997,7 @@ fn toggle_pill(
         x += 10.0;
     }
     ui.painter().galley(
-        pos2(x, rect.center().y - galley.size().y * 0.5),
+        pos2(x, rect.center().y - galley.size().y * 0.5 - 0.5),
         galley,
         text_col,
     );
@@ -914,6 +1005,189 @@ fn toggle_pill(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp
+}
+
+fn log_stream_segmented_filter(
+    ui: &mut Ui,
+    current: LogStreamFilter,
+    stderr_count: usize,
+    err_count: usize,
+    p: &Palette,
+) -> Option<LogStreamFilter> {
+    let dark = ui.visuals().dark_mode;
+    let track_fill = if dark { p.bg } else { p.control };
+    let thumb_fill = if dark { p.control } else { p.raised };
+    let thumb_stroke = if dark {
+        Stroke::new(1.0, p.text_dim.gamma_multiply(0.28))
+    } else {
+        Stroke::new(1.0, p.border)
+    };
+
+    let items = [
+        (LogStreamFilter::All, 0usize, "Show all log lines"),
+        (LogStreamFilter::Stdout, 0usize, "Show stdout lines only"),
+        (
+            LogStreamFilter::Stderr,
+            stderr_count,
+            "Show stderr lines only",
+        ),
+        (
+            LogStreamFilter::System,
+            0usize,
+            "Show system lifecycle messages",
+        ),
+        (
+            LogStreamFilter::Errors,
+            err_count,
+            "Show error lines across all streams",
+        ),
+    ];
+
+    let mut picked = None;
+    Frame::new()
+        .fill(track_fill)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(Radius::MD)
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (idx, (sf, count, tooltip)) in items.iter().copied().enumerate() {
+                    let active = current == sf;
+                    let is_alert = matches!(sf, LogStreamFilter::Stderr | LogStreamFilter::Errors);
+                    let prev_active = idx > 0 && current == items[idx - 1].0;
+
+                    let font = if active {
+                        semibold(10.5)
+                    } else {
+                        FontId::proportional(10.5)
+                    };
+                    let base_fg = if active {
+                        if is_alert {
+                            p.deleted
+                        } else {
+                            p.text
+                        }
+                    } else {
+                        p.text_dim
+                    };
+                    let measure_galley = ui.painter().layout_no_wrap(
+                        sf.label().to_string(),
+                        font.clone(),
+                        base_fg,
+                    );
+
+                    let badge_galley = if count > 0 {
+                        let badge_fg = if active { Color32::WHITE } else { p.deleted };
+                        Some((
+                            ui.painter().layout_no_wrap(
+                                format!("{count}"),
+                                semibold(9.5),
+                                badge_fg,
+                            ),
+                            badge_fg,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    let badge_w = badge_galley
+                        .as_ref()
+                        .map(|(g, _)| (g.size().x + 8.0).max(15.0))
+                        .unwrap_or(0.0);
+                    let pad_left = 9.0;
+                    let pad_right = if badge_galley.is_some() { 5.0 } else { 9.0 };
+                    let gap = if badge_galley.is_some() { 5.0 } else { 0.0 };
+                    let desired = vec2(
+                        pad_left + measure_galley.size().x + gap + badge_w + pad_right,
+                        22.0,
+                    );
+                    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                    let hovered = resp.hovered();
+
+                    if idx > 0 && !active && !prev_active {
+                        let dx = rect.left() - 1.0;
+                        ui.painter().line_segment(
+                            [pos2(dx, rect.center().y - 6.0), pos2(dx, rect.center().y + 6.0)],
+                            Stroke::new(1.0, p.border.gamma_multiply(0.8)),
+                        );
+                    }
+
+                    let lbl_galley = if hovered && !active {
+                        ui.painter()
+                            .layout_no_wrap(sf.label().to_string(), font, p.text)
+                    } else {
+                        measure_galley
+                    };
+                    let lbl_fg = if hovered && !active { p.text } else { base_fg };
+
+                    if active {
+                        if !dark && !is_alert {
+                            let shadow_rect = rect.translate(vec2(0.0, 1.0));
+                            ui.painter().rect_filled(
+                                shadow_rect,
+                                Radius::SM,
+                                Color32::from_black_alpha(12),
+                            );
+                        }
+                        let (fill, stroke) = if is_alert {
+                            (
+                                p.deleted.gamma_multiply(if dark { 0.20 } else { 0.13 }),
+                                Stroke::new(1.0, p.deleted.gamma_multiply(0.42)),
+                            )
+                        } else {
+                            (thumb_fill, thumb_stroke)
+                        };
+                        ui.painter()
+                            .rect(rect, Radius::SM, fill, stroke, StrokeKind::Inside);
+                    } else if hovered {
+                        ui.painter().rect_filled(
+                            rect,
+                            Radius::SM,
+                            p.hover.gamma_multiply(0.75),
+                        );
+                    }
+
+                    ui.painter().galley(
+                        pos2(rect.left() + pad_left, rect.center().y - lbl_galley.size().y * 0.5),
+                        lbl_galley,
+                        lbl_fg,
+                    );
+                    if let Some((bg, bfg)) = badge_galley {
+                        let brect = Rect::from_center_size(
+                            pos2(rect.right() - pad_right - badge_w * 0.5, rect.center().y),
+                            vec2(badge_w, 15.0),
+                        );
+                        let (bfill, bstroke) = if active {
+                            (p.deleted, Stroke::NONE)
+                        } else {
+                            (
+                                p.deleted.gamma_multiply(if dark { 0.20 } else { 0.13 }),
+                                Stroke::new(1.0, p.deleted.gamma_multiply(0.28)),
+                            )
+                        };
+                        ui.painter()
+                            .rect(brect, 7.5, bfill, bstroke, StrokeKind::Inside);
+                        ui.painter().galley(
+                            pos2(
+                                brect.center().x - bg.size().x * 0.5,
+                                brect.center().y - bg.size().y * 0.5,
+                            ),
+                            bg,
+                            bfg,
+                        );
+                    }
+
+                    if hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.on_hover_text(tooltip).clicked() && !active {
+                        picked = Some(sf);
+                    }
+                }
+            });
+        });
+    picked
 }
 
 fn dismissible_chip(ui: &mut Ui, label: &str, color: Color32) -> bool {
@@ -1057,12 +1331,23 @@ fn group_key_for(
     }
 }
 
+fn group_pin_key(dim: ServiceGroupBy, name: &str) -> String {
+    match dim {
+        ServiceGroupBy::Group => name.to_string(),
+        ServiceGroupBy::Directory => format!("dir::{name}"),
+        ServiceGroupBy::Runner => format!("runner::{name}"),
+        ServiceGroupBy::Status => format!("status::{name}"),
+        ServiceGroupBy::Color => format!("color::{name}"),
+        ServiceGroupBy::None => format!("none::{name}"),
+    }
+}
+
 fn group_order_rank(
     name: &str,
     state: &ServicesUiState,
     group_by: ServiceGroupBy,
 ) -> (bool, usize, String) {
-    let pinned = group_by == ServiceGroupBy::Group && state.group_pinned(name);
+    let pinned = state.group_pinned(&group_pin_key(group_by, name));
     let idx = if group_by == ServiceGroupBy::Group {
         state
             .view
@@ -1139,6 +1424,7 @@ pub fn show(
     actions: &mut Vec<ServicesAction>,
     render_ports: impl FnOnce(&mut Ui),
     render_history: impl FnOnce(&mut Ui),
+    render_ram: impl FnOnce(&mut Ui),
 ) {
     let p = Palette::of(ui);
     let total_w = ui.available_width();
@@ -1249,6 +1535,7 @@ pub fn show(
                                         .clicked()
                                     {
                                         state.search.clear();
+                                        state.view.search.clear();
                                         state.view.running_only = false;
                                         state.view.errors_only = false;
                                         state.view.runner_filter = None;
@@ -1324,6 +1611,7 @@ pub fn show(
                                             ui.separator();
                                             if ui.button("Clear All Filters").clicked() {
                                                 state.search.clear();
+                                                state.view.search.clear();
                                                 state.view.running_only = false;
                                                 state.view.errors_only = false;
                                                 state.view.runner_filter = None;
@@ -1504,12 +1792,17 @@ pub fn show(
                         .inner_margin(Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let prev_search = state.search.clone();
                             widgets::clearable_text_edit(
                                 ui,
                                 &mut state.search,
                                 Some(ui.available_width()),
                                 |te| te.hint_text("Search services, commands, ports…"),
                             );
+                            if state.search != prev_search {
+                                state.view.search = state.search.clone();
+                                actions.push(ServicesAction::ViewConfigChanged);
+                            }
                         });
 
                     // ── Filter pills row (Running / Errors / Type) ────────────
@@ -1708,8 +2001,7 @@ pub fn show(
                         && !state.view.hide_empty_groups
                         && !existing_groups.is_empty();
 
-                    let footer_h = 34.0;
-                    let scroll_h = (ui.available_height() - footer_h).max(100.0);
+                    let scroll_h = ui.available_height().max(100.0);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
                     let is_dragging = state.drag.is_some();
                     let drag_released = is_dragging && ui.input(|i| i.pointer.any_released());
@@ -1748,49 +2040,172 @@ pub fn show(
                                     ui.add_space(6.0);
                                     if ui.button("Clear Filters").clicked() {
                                         state.search.clear();
+                                        state.view.search.clear();
                                         state.view.running_only = false;
                                         state.view.errors_only = false;
                                         state.view.runner_filter = None;
                                         actions.push(ServicesAction::ViewConfigChanged);
                                     }
                                 });
-                            } else if levels.is_empty() {
-                                for svc in &filtered {
-                                    render_service_row(
+                            } else {
+                                let is_svc_or_group_pinned = |svc: &DevServiceConfig| -> bool {
+                                    svc.pinned
+                                        || levels.iter().any(|&dim| {
+                                            let key = group_key_for(svc, manager, dim, &state.view);
+                                            state.group_pinned(&group_pin_key(dim, &key))
+                                        })
+                                };
+                                let (pinned_svcs, unpinned_svcs): (
+                                    Vec<&DevServiceConfig>,
+                                    Vec<&DevServiceConfig>,
+                                ) = if state.view.pin_favorites {
+                                    filtered
+                                        .iter()
+                                        .copied()
+                                        .partition(|s| is_svc_or_group_pinned(s))
+                                } else {
+                                    (Vec::new(), filtered.clone())
+                                };
+                                let (pinned_empty_groups, unpinned_existing_groups): (
+                                    Vec<String>,
+                                    Vec<String>,
+                                ) = if state.view.pin_favorites {
+                                    existing_groups
+                                        .iter()
+                                        .cloned()
+                                        .partition(|g| state.group_pinned(g))
+                                } else {
+                                    (Vec::new(), existing_groups.clone())
+                                };
+                                let has_pinned_section = !pinned_svcs.is_empty()
+                                    || (show_empty_top_groups && !pinned_empty_groups.is_empty());
+                                let has_unpinned_section = !unpinned_svcs.is_empty()
+                                    || (show_empty_top_groups
+                                        && !unpinned_existing_groups.is_empty());
+
+                                if has_pinned_section {
+                                    // Clear "PINNED" section header
+                                    let (hdr_rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 18.0),
+                                        Sense::hover(),
+                                    );
+                                    widgets::paint_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            pos2(hdr_rect.left() + 14.0, hdr_rect.center().y),
+                                            vec2(9.5, 9.5),
+                                        ),
+                                        Icon::PinFilled,
+                                        p.modified,
+                                    );
+                                    let pin_lbl = ui.painter().layout_no_wrap(
+                                        "PINNED".to_string(),
+                                        semibold(9.5),
+                                        p.text_dim,
+                                    );
+                                    ui.painter().galley(
+                                        pos2(
+                                            hdr_rect.left() + 23.0,
+                                            hdr_rect.center().y - pin_lbl.size().y * 0.5,
+                                        ),
+                                        pin_lbl,
+                                        p.text_dim,
+                                    );
+
+                                    if levels.is_empty() {
+                                        for svc in &pinned_svcs {
+                                            render_service_row(
+                                                ui,
+                                                svc,
+                                                0,
+                                                None,
+                                                manager,
+                                                snapshot,
+                                                state,
+                                                &existing_groups,
+                                                &p,
+                                                pointer_pos,
+                                                &mut drop_target,
+                                                actions,
+                                            );
+                                        }
+                                    } else {
+                                        let base_x = ui.cursor().left() + 8.0;
+                                        ui.push_id("pinned-svcs-tree", |ui| {
+                                            render_group_level(
+                                                ui,
+                                                &pinned_svcs,
+                                                &levels,
+                                                0,
+                                                "__pinned__",
+                                                None,
+                                                base_x,
+                                                &q,
+                                                manager,
+                                                snapshot,
+                                                state,
+                                                &pinned_empty_groups,
+                                                &p,
+                                                pointer_pos,
+                                                &mut drop_target,
+                                                actions,
+                                            );
+                                        });
+                                    }
+                                    if has_unpinned_section {
+                                        let (sep_rect, _) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 14.0),
+                                            Sense::hover(),
+                                        );
+                                        let line_y = sep_rect.center().y;
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(sep_rect.left() + 8.0, line_y),
+                                                pos2(sep_rect.right() - 8.0, line_y),
+                                            ],
+                                            Stroke::new(1.0, p.text_dim.gamma_multiply(0.35)),
+                                        );
+                                    }
+                                }
+
+                                if levels.is_empty() {
+                                    for svc in &unpinned_svcs {
+                                        render_service_row(
+                                            ui,
+                                            svc,
+                                            0,
+                                            None,
+                                            manager,
+                                            snapshot,
+                                            state,
+                                            &existing_groups,
+                                            &p,
+                                            pointer_pos,
+                                            &mut drop_target,
+                                            actions,
+                                        );
+                                    }
+                                } else if has_unpinned_section {
+                                    let base_x = ui.cursor().left() + 8.0;
+                                    render_group_level(
                                         ui,
-                                        svc,
+                                        &unpinned_svcs,
+                                        &levels,
                                         0,
+                                        "",
                                         None,
+                                        base_x,
+                                        &q,
                                         manager,
                                         snapshot,
                                         state,
-                                        &existing_groups,
+                                        &unpinned_existing_groups,
                                         &p,
                                         pointer_pos,
                                         &mut drop_target,
                                         actions,
                                     );
                                 }
-                            } else {
-                                let base_x = ui.cursor().left() + 8.0;
-                                render_group_level(
-                                    ui,
-                                    &filtered,
-                                    &levels,
-                                    0,
-                                    "",
-                                    None,
-                                    base_x,
-                                    &q,
-                                    manager,
-                                    snapshot,
-                                    state,
-                                    &existing_groups,
-                                    &p,
-                                    pointer_pos,
-                                    &mut drop_target,
-                                    actions,
-                                );
                             }
 
                             // Extra bottom space for comfortable scrolling
@@ -1912,97 +2327,6 @@ pub fn show(
                         );
                         painter.galley(gr.min + vec2(8.0, 4.0), galley, p.text);
                     }
-
-                    // ── Compact sidebar footer summary ────────────────────────
-                    let (fdiv, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().rect_filled(fdiv, 0.0, p.border);
-                    Frame::new()
-                        .inner_margin(Margin {
-                            left: 12,
-                            right: 12,
-                            top: 7,
-                            bottom: 8,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (dr, _) =
-                                    ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                                ui.painter().circle_filled(
-                                    dr.center(),
-                                    3.2,
-                                    if running_total > 0 {
-                                        p.added
-                                    } else {
-                                        p.text_dim.gamma_multiply(0.6)
-                                    },
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{running_total} running / {}",
-                                        services_list.len()
-                                    ))
-                                    .font(FontId::monospace(10.5))
-                                    .color(if running_total > 0 { p.added } else { p.text_dim }),
-                                );
-                                if error_total > 0 {
-                                    ui.label(
-                                        RichText::new(format!("• {error_total} err"))
-                                            .font(semibold(10.5))
-                                            .color(p.deleted),
-                                    );
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if state.selected_groups.len() > 1 {
-                                        let msg = format!("{} groups selected", state.selected_groups.len());
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(msg)
-                                                        .font(semibold(10.0))
-                                                        .color(p.accent),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text("Right-click a selected group for bulk actions · Click or press Esc to clear")
-                                            .clicked()
-                                        {
-                                            state.clear_multi_selection();
-                                        }
-                                    } else if state.selected_services.len() > 1 {
-                                        let msg = format!("{} selected", state.selected_services.len());
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(msg)
-                                                        .font(semibold(10.0))
-                                                        .color(p.accent),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text("Right-click a selected service for bulk actions · Click or press Esc to clear")
-                                            .clicked()
-                                        {
-                                            state.clear_multi_selection();
-                                        }
-                                    } else if services_list.len() != filtered.len() {
-                                        ui.label(
-                                            RichText::new(format!("{} shown", filtered.len()))
-                                                .size(10.0)
-                                                .color(p.text_dim),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new("drag to reorder")
-                                                .size(10.0)
-                                                .color(p.text_dim.gamma_multiply(0.65)),
-                                        );
-                                    }
-                                });
-                            });
-                        });
                 });
         });
 
@@ -2066,6 +2390,15 @@ pub fn show(
         } else if !manager.runs.is_empty() {
             state.active_run_id = manager.runs.last().map(|r| r.run_id);
         }
+        // Split pane only makes sense with two distinct open runs.
+        if let Some(sid) = state.split_run_id
+            && (manager.runs.len() < 2
+                || !manager.runs.iter().any(|r| r.run_id == sid)
+                || state.active_run_id == Some(sid))
+        {
+            state.split_run_id = None;
+            state.split_focus_right = false;
+        }
 
         ui.vertical(|ui| {
             let log_w = ui.available_width();
@@ -2074,13 +2407,21 @@ pub fn show(
             ui.spacing_mut().item_spacing = saved_spacing;
 
             // Render NightDB-style Run Tab Bar whenever at least 1 tab exists
-            if !manager.runs.is_empty() || state.ports_tab_open || state.history_tab_open {
+            if !manager.runs.is_empty()
+                || state.ports_tab_open
+                || state.history_tab_open
+                || state.ram_tab_open
+            {
                 render_run_tab_bar(ui, services_list, manager, snapshot, state, &p, actions);
             }
 
             let ports_tab_active = state.ports_tab_open && state.ports_tab_active;
             let history_tab_active =
                 !ports_tab_active && state.history_tab_open && state.history_tab_active;
+            let ram_tab_active = !ports_tab_active
+                && !history_tab_active
+                && state.ram_tab_open
+                && state.ram_tab_active;
             let active_run = state.active_run_id.and_then(|id| manager.run(id));
             let selected_svc = active_run
                 .and_then(|r| services_list.iter().find(|s| s.id == r.service_id))
@@ -2099,16 +2440,108 @@ pub fn show(
                 ui.vertical(|ui| {
                     render_history(ui);
                 });
+            } else if ram_tab_active {
+                ui.vertical(|ui| {
+                    render_ram(ui);
+                });
             } else if let Some(run) = active_run {
-                render_run_console_workbench(
-                    ui,
-                    run,
-                    selected_svc,
-                    snapshot,
-                    state,
-                    &p,
-                    actions,
-                );
+                let split_run = state
+                    .split_run_id
+                    .and_then(|id| manager.run(id))
+                    .filter(|r| r.run_id != run.run_id);
+                state.last_content_rect = Some(ui.available_rect_before_wrap());
+                if let Some(run2) = split_run {
+                    let full = ui.available_rect_before_wrap();
+                    let gap = 5.0;
+                    let ratio = state.split_ratio.clamp(0.2, 0.8);
+                    let left_w = ((full.width() - gap) * ratio).round();
+                    let left_rect = Rect::from_min_size(full.min, vec2(left_w, full.height()));
+                    let split_x = left_rect.right();
+                    let right_rect = Rect::from_min_max(pos2(split_x + gap, full.top()), full.max);
+                    let svc2 = services_list.iter().find(|s| s.id == run2.service_id);
+
+                    // Draggable divider between the two panes.
+                    let div_rect = Rect::from_min_max(
+                        pos2(split_x, full.top()),
+                        pos2(split_x + gap, full.bottom()),
+                    );
+                    let div_resp = ui
+                        .interact(div_rect, ui.id().with("run-split-divider"), Sense::drag())
+                        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+                    if div_resp.dragged()
+                        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                    {
+                        state.split_ratio =
+                            ((pos.x - full.left()) / full.width().max(1.0)).clamp(0.2, 0.8);
+                    }
+                    ui.painter().rect_filled(
+                        div_rect,
+                        0.0,
+                        if div_resp.hovered() || div_resp.dragged() {
+                            p.accent.gamma_multiply(0.6)
+                        } else {
+                            p.border
+                        },
+                    );
+
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt("run-split-left")
+                            .max_rect(left_rect),
+                        |ui| {
+                            ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                            render_run_console_workbench(
+                                ui, run, selected_svc, snapshot, state, &p, actions,
+                            );
+                        },
+                    );
+                    // Only the left pane hosts the integrated terminal drawer.
+                    let term_was_open = state.terminal.open;
+                    state.terminal.open = false;
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt("run-split-right")
+                            .max_rect(right_rect),
+                        |ui| {
+                            ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+                            render_run_console_workbench(
+                                ui, run2, svc2, snapshot, state, &p, actions,
+                            );
+                        },
+                    );
+                    state.terminal.open = term_was_open;
+                    ui.allocate_rect(full, Sense::hover());
+
+                    // Focus follows clicks; focused pane gets an accent line on top.
+                    if ui.input(|i| i.pointer.any_pressed())
+                        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                    {
+                        if left_rect.contains(pos) {
+                            state.split_focus_right = false;
+                            state.selected_id = Some(run.service_id.clone());
+                        } else if right_rect.contains(pos) {
+                            state.split_focus_right = true;
+                            state.selected_id = Some(run2.service_id.clone());
+                        }
+                    }
+                    let focus_rect = if state.split_focus_right { right_rect } else { left_rect };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(focus_rect.min, vec2(focus_rect.width(), 2.0)),
+                        0.0,
+                        p.accent,
+                    );
+                } else {
+                    state.split_focus_right = false;
+                    render_run_console_workbench(
+                        ui,
+                        run,
+                        selected_svc,
+                        snapshot,
+                        state,
+                        &p,
+                        actions,
+                    );
+                }
             } else if let Some(svc) = selected_svc {
                 render_service_preview(ui, svc, state, &p, actions);
             } else {
@@ -2222,17 +2655,13 @@ fn render_group_level<'a>(
     let mut buckets: Vec<(String, Vec<&'a DevServiceConfig>)> = grouped.into_values().collect();
     buckets.sort_by(|a, b| group_order_rank(&a.0, state, dim).cmp(&group_order_rank(&b.0, state, dim)));
 
-    // Split custom Group lists into pinned (top) and unpinned (bottom) sections.
+    // Split group lists into pinned (top) and unpinned (bottom) sections.
     let (pinned_buckets, unpinned_buckets): (
         Vec<(String, Vec<&'a DevServiceConfig>)>,
         Vec<(String, Vec<&'a DevServiceConfig>)>,
-    ) = if dim == ServiceGroupBy::Group {
-        buckets
-            .into_iter()
-            .partition(|(gname, _)| state.group_pinned(gname))
-    } else {
-        (Vec::new(), buckets)
-    };
+    ) = buckets
+        .into_iter()
+        .partition(|(gname, _)| state.group_pinned(&group_pin_key(dim, gname)));
 
     let has_pinned = !pinned_buckets.is_empty();
     let has_unpinned = !unpinned_buckets.is_empty();
@@ -2258,7 +2687,7 @@ fn render_group_level<'a>(
         }
 
         for (gname, sub_items) in section_buckets {
-            let path_key = if depth == 0 {
+            let path_key = if parent_key.is_empty() {
                 gname.clone()
             } else {
                 format!("{parent_key}\u{1f}{gname}")
@@ -2423,7 +2852,7 @@ fn render_group_row(
     };
     let row_h = if depth == 0 { ROW_H } else { ROW_H - 2.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), sense);
-    let hovered = resp.hovered();
+    let hovered = (resp.hovered() || ui.rect_contains_pointer(rect)) && state.drag.is_none();
     if is_group_selected {
         ui.painter()
             .rect_filled(rect, 0.0, p.selected.gamma_multiply(if hovered { 0.9 } else { 0.75 }));
@@ -2463,11 +2892,12 @@ fn render_group_row(
         folder_color,
     );
 
-    // Name (+ pin indicator for pinned custom groups)
-    let is_pinned = is_custom_group && state.group_pinned(name);
+    // Name (+ pin indicator for pinned groups)
+    let pin_key = group_pin_key(group_by, name);
+    let is_pinned = state.group_pinned(&pin_key);
     let name_x = x + 34.0;
-    let right_reserve = if hovered && !group_ids.is_empty() {
-        86.0
+    let right_reserve = if hovered {
+        if group_ids.is_empty() { 32.0 } else { 108.0 }
     } else {
         54.0
     };
@@ -2479,15 +2909,16 @@ fn render_group_row(
     } else {
         p.text
     };
-    let name_galley = ui.painter().layout(
-        name.to_string(),
+    let name_galley = layout_single_line_truncated(
+        ui.painter(),
+        name,
         semibold(font_sz),
         text_col,
         max_name_w,
     );
     let name_w = name_galley.size().x;
     ui.painter().galley(
-        pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
+        pos2(name_x, rect.center().y - name_galley.size().y * 0.5 - 0.5),
         name_galley,
         text_col,
     );
@@ -2504,31 +2935,58 @@ fn render_group_row(
     }
 
     // Right side: hover quick actions OR running/total counter
-    if hovered && !group_ids.is_empty() {
-        let stop_r = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(20.0, 20.0));
-        let play_r = Rect::from_center_size(pos2(rect.right() - 38.0, rect.center().y), vec2(20.0, 20.0));
-        let play_resp = ui.interact(
-            play_r,
-            ui.scope_id().with(("grp-play", path_key)),
-            Sense::click(),
-        );
-        let stop_resp = ui.interact(
-            stop_r,
-            ui.scope_id().with(("grp-stop", path_key)),
-            Sense::click(),
-        );
-        if play_resp.hovered() {
-            ui.painter().rect_filled(play_r, 3.0, p.added.gamma_multiply(0.2));
+    if hovered {
+        let pin_x = if group_ids.is_empty() {
+            rect.right() - 16.0
+        } else {
+            rect.right() - 60.0
+        };
+        let pin_r = Rect::from_center_size(pos2(pin_x, rect.center().y), vec2(20.0, 20.0));
+        let pin_resp = ui.interact(pin_r, ui.scope_id().with(("grp-pin", path_key)), Sense::click());
+        if pin_resp.hovered() {
+            ui.painter().rect_filled(pin_r, 3.0, p.modified.gamma_multiply(0.2));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        widgets::paint_icon(ui.painter(), play_r.shrink(4.0), Icon::Play, p.added);
-        if stop_resp.hovered() {
-            ui.painter().rect_filled(stop_r, 3.0, p.deleted.gamma_multiply(0.2));
+        let alpha = if is_pinned || pin_resp.hovered() { 1.0 } else { 0.45 };
+        widgets::paint_icon(
+            ui.painter(),
+            pin_r.shrink(4.0),
+            if is_pinned { Icon::PinFilled } else { Icon::Pin },
+            if is_pinned { p.modified } else { p.text_dim }.gamma_multiply(alpha),
+        );
+        if pin_resp
+            .on_hover_text(if is_pinned { "Pinned to top · click to unpin" } else { "Pin group to top" })
+            .clicked()
+        {
+            actions.push(ServicesAction::ToggleGroupPin(pin_key.clone()));
         }
-        widgets::paint_icon(ui.painter(), stop_r.shrink(4.0), Icon::Stop, p.deleted);
-        if play_resp.on_hover_text("Start all in group").clicked() {
-            actions.push(ServicesAction::StartIds(group_ids.to_vec()));
-        } else if stop_resp.on_hover_text("Stop all in group").clicked() {
-            actions.push(ServicesAction::StopIds(group_ids.to_vec()));
+
+        if !group_ids.is_empty() {
+            let stop_r = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(20.0, 20.0));
+            let play_r = Rect::from_center_size(pos2(rect.right() - 38.0, rect.center().y), vec2(20.0, 20.0));
+            let play_resp = ui.interact(
+                play_r,
+                ui.scope_id().with(("grp-play", path_key)),
+                Sense::click(),
+            );
+            let stop_resp = ui.interact(
+                stop_r,
+                ui.scope_id().with(("grp-stop", path_key)),
+                Sense::click(),
+            );
+            if play_resp.hovered() {
+                ui.painter().rect_filled(play_r, 3.0, p.added.gamma_multiply(0.2));
+            }
+            widgets::paint_icon(ui.painter(), play_r.shrink(4.0), Icon::Play, p.added);
+            if stop_resp.hovered() {
+                ui.painter().rect_filled(stop_r, 3.0, p.deleted.gamma_multiply(0.2));
+            }
+            widgets::paint_icon(ui.painter(), stop_r.shrink(4.0), Icon::Stop, p.deleted);
+            if play_resp.on_hover_text("Start all in group").clicked() {
+                actions.push(ServicesAction::StartIds(group_ids.to_vec()));
+            } else if stop_resp.on_hover_text("Stop all in group").clicked() {
+                actions.push(ServicesAction::StopIds(group_ids.to_vec()));
+            }
         }
     } else {
         let count_text = format!("{running_count}/{total_count}");
@@ -2540,7 +2998,7 @@ fn render_group_row(
         );
         let cw = count_galley.size().x;
         ui.painter().galley(
-            pos2(rx - cw, rect.center().y - count_galley.size().y * 0.5),
+            pos2(rx - cw, rect.center().y - count_galley.size().y * 0.5 - 1.0),
             count_galley,
             if running_count > 0 { p.added } else { p.text_dim },
         );
@@ -2565,8 +3023,6 @@ fn render_group_row(
     if resp.clicked() {
         let mods = ui.input(|i| i.modifiers);
         if is_custom_group && mods.shift {
-            state.selected_services.clear();
-            state.service_selection_anchor = None;
             let range = select_range(
                 &state.prev_groups_order,
                 state.group_selection_anchor.as_deref(),
@@ -2579,8 +3035,6 @@ fn render_group_row(
                 state.group_selection_anchor = Some(name.to_string());
             }
         } else if is_custom_group && (mods.ctrl || mods.command) {
-            state.selected_services.clear();
-            state.service_selection_anchor = None;
             if !state.selected_groups.remove(name) {
                 state.selected_groups.insert(name.to_string());
             }
@@ -2747,19 +3201,37 @@ fn render_group_row(
                 }
                 ui.separator();
             }
+            if ui
+                .button(if is_pinned { "Unpin Folder" } else { "Pin Folder to Top" })
+                .clicked()
+            {
+                actions.push(ServicesAction::ToggleGroupPin(pin_key.clone()));
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Configure Path Format…").clicked() {
                 state.organizer_open = true;
                 ui.close();
             }
         });
-    } else if !group_ids.is_empty() {
+    } else {
         resp.context_menu(|ui| {
-            if ui.button("▶  Start All").clicked() {
-                actions.push(ServicesAction::StartIds(group_ids.to_vec()));
-                ui.close();
+            if !group_ids.is_empty() {
+                if ui.button("▶  Start All").clicked() {
+                    actions.push(ServicesAction::StartIds(group_ids.to_vec()));
+                    ui.close();
+                }
+                if ui.button("■  Stop All").clicked() {
+                    actions.push(ServicesAction::StopIds(group_ids.to_vec()));
+                    ui.close();
+                }
+                ui.separator();
             }
-            if ui.button("■  Stop All").clicked() {
-                actions.push(ServicesAction::StopIds(group_ids.to_vec()));
+            if ui
+                .button(if is_pinned { "Unpin Group" } else { "Pin Group to Top" })
+                .clicked()
+            {
+                actions.push(ServicesAction::ToggleGroupPin(pin_key.clone()));
                 ui.close();
             }
         });
@@ -2872,9 +3344,21 @@ fn render_service_row(
         x += bw + 6.0;
     }
 
-    // Right side reserve
+    // Right side reserve (account for multiple ports, error badge, and instance count)
     let right_reserve = if status.is_active() {
-        160.0
+        let mut r = 93.0; // [HUD], [■], [↻], [+]
+        if active_instances >= 2 {
+            r += 24.0;
+        }
+        if has_errors {
+            r += 24.0;
+        }
+        if !service_ports.is_empty() {
+            r += (service_ports.len().min(2) as f32) * 38.0 + 14.0;
+        } else {
+            r += 48.0; // "running" label
+        }
+        r
     } else if hovered && state.drag.is_none() {
         36.0
     } else {
@@ -2891,13 +3375,15 @@ fn render_service_row(
         FontId::proportional(11.8)
     };
     let max_name_w = (rect.right() - x - right_reserve).max(32.0);
-    let name_galley = ui
-        .painter()
-        .layout(svc.name.clone(), name_font, name_color, max_name_w);
-    ui.painter()
-        .galley(pos2(x, cy - name_galley.size().y * 0.5), name_galley, name_color);
+    let name_galley =
+        layout_single_line_truncated(ui.painter(), &svc.name, name_font, name_color, max_name_w);
+    ui.painter().galley(
+        pos2(x, cy - name_galley.size().y * 0.5 - 0.5),
+        name_galley,
+        name_color,
+    );
 
-    // Right side: for running services always show quick actions ([Stop] [Restart] [+])
+    // Right side: for running services always show quick actions ([HUD] [Stop] [Restart] [+])
     // and clickable port badge(s) without shifting layout on hover.
     let mut handled_btn = false;
     if status.is_active() {
@@ -2911,6 +3397,8 @@ fn render_service_row(
         let restart_r = Rect::from_center_size(pos2(rx - 9.5, cy), btn_size);
         rx -= 21.0;
         let stop_r = Rect::from_center_size(pos2(rx - 9.5, cy), btn_size);
+        rx -= 21.0;
+        let hud_r = Rect::from_center_size(pos2(rx - 9.5, cy), btn_size);
         rx -= 24.0;
 
         let n_resp = ui.interact(
@@ -2928,8 +3416,29 @@ fn render_service_row(
             ui.scope_id().with(("svc-stp", &svc.id)),
             if interactive { Sense::click() } else { Sense::hover() },
         );
+        let h_resp = ui.interact(
+            hud_r,
+            ui.scope_id().with(("svc-hud", &svc.id)),
+            if interactive { Sense::click() } else { Sense::hover() },
+        );
 
         let dim_alpha = if hovered { 1.0 } else { 0.45 };
+        if h_resp.hovered() {
+            ui.painter().rect_filled(hud_r, 3.0, p.accent.gamma_multiply(0.2));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let hud_col = if svc.hud {
+            p.accent
+        } else {
+            p.text_dim.gamma_multiply(if h_resp.hovered() {
+                1.0
+            } else if hovered {
+                0.45
+            } else {
+                0.25
+            })
+        };
+        widgets::paint_icon(ui.painter(), hud_r.shrink(4.0), Icon::MiniHud, hud_col);
         if s_resp.hovered() {
             ui.painter().rect_filled(stop_r, 3.0, p.deleted.gamma_multiply(0.2));
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2973,6 +3482,16 @@ fn render_service_row(
                 handled_btn = true;
             } else if r_resp.on_hover_text("Restart service").clicked() {
                 actions.push(ServicesAction::Restart(svc.id.clone()));
+                handled_btn = true;
+            } else if h_resp
+                .on_hover_text(if svc.hud {
+                    "Shown in Mini-HUD · click to remove"
+                } else {
+                    "Show in Mini-HUD"
+                })
+                .clicked()
+            {
+                actions.push(ServicesAction::ToggleHud(svc.id.clone()));
                 handled_btn = true;
             }
         }
@@ -3081,6 +3600,45 @@ fn render_service_row(
             actions.push(ServicesAction::StartRun(svc.id.clone()));
             handled_btn = true;
         }
+        // One-click pins: faded until set / hovered. [HUD] [Top] [Play]
+        let top_r = Rect::from_center_size(pos2(play_r.left() - 12.0, cy), btn_size);
+        let hud_r = Rect::from_center_size(pos2(top_r.left() - 12.0, cy), btn_size);
+        for (r, id_salt, icon, on, col, tip_on, tip_off) in [
+            (
+                hud_r,
+                "svc-hud",
+                Icon::MiniHud,
+                svc.hud,
+                p.accent,
+                "Shown in Mini-HUD · click to remove",
+                "Show in Mini-HUD",
+            ),
+            (
+                top_r,
+                "svc-top",
+                if svc.pinned { Icon::PinFilled } else { Icon::Pin },
+                svc.pinned,
+                p.modified,
+                "Pinned to top · click to unpin",
+                "Pin to top",
+            ),
+        ] {
+            let resp = ui.interact(r, ui.scope_id().with((id_salt, &svc.id)), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 3.0, col.gamma_multiply(0.2));
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let alpha = if on || resp.hovered() { 1.0 } else { 0.35 };
+            widgets::paint_icon(ui.painter(), r.shrink(4.0), icon, if on { col } else { p.text_dim }.gamma_multiply(alpha));
+            if resp.on_hover_text(if on { tip_on } else { tip_off }).clicked() {
+                actions.push(if id_salt == "svc-hud" {
+                    ServicesAction::ToggleHud(svc.id.clone())
+                } else {
+                    ServicesAction::TogglePin(svc.id.clone())
+                });
+                handled_btn = true;
+            }
+        }
     } else {
         let mut rx = rect.right() - 10.0;
         if has_errors {
@@ -3097,27 +3655,36 @@ fn render_service_row(
                 .galley(pos2(er.left() + 3.0, cy - eg.size().y * 0.5), eg, p.deleted);
             rx -= ew + 5.0;
         }
-        if let Some(exp) = svc.expected_port {
-            let pg = ui
-                .painter()
-                .layout_no_wrap(format!(":{exp}"), FontId::monospace(10.0), p.text_dim);
-            ui.painter()
-                .galley(pos2(rx - pg.size().x, cy - pg.size().y * 0.5), pg, p.text_dim);
-        } else if svc.pinned {
+        if svc.pinned {
             widgets::paint_icon(
                 ui.painter(),
                 Rect::from_center_size(pos2(rx - 5.0, cy), vec2(10.0, 10.0)),
                 Icon::PinFilled,
                 p.modified,
             );
+            rx -= 15.0;
+        }
+        if svc.hud {
+            widgets::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(pos2(rx - 6.0, cy), vec2(12.0, 12.0)),
+                Icon::MiniHud,
+                p.accent,
+            );
+            rx -= 17.0;
+        }
+        if let Some(exp) = svc.expected_port {
+            let pg = ui
+                .painter()
+                .layout_no_wrap(format!(":{exp}"), FontId::monospace(10.0), p.text_dim);
+            ui.painter()
+                .galley(pos2(rx - pg.size().x, cy - pg.size().y * 0.5), pg, p.text_dim);
         }
     }
 
     if !handled_btn && resp.clicked() {
         let mods = ui.input(|i| i.modifiers);
         if mods.shift {
-            state.selected_groups.clear();
-            state.group_selection_anchor = None;
             let anchor = state
                 .service_selection_anchor
                 .as_deref()
@@ -3131,8 +3698,6 @@ fn render_service_row(
             }
             state.selected_id = Some(svc.id.clone());
         } else if mods.ctrl || mods.command {
-            state.selected_groups.clear();
-            state.group_selection_anchor = None;
             if state.selected_services.is_empty()
                 && let Some(prev) = state.selected_id.clone()
                 && prev != svc.id
@@ -3152,6 +3717,7 @@ fn render_service_row(
             state.selected_id = Some(svc.id.clone());
             state.ports_tab_active = false;
             state.history_tab_active = false;
+            state.ram_tab_active = false;
             if let Some(latest) = manager.latest_run_for_service(&svc.id) {
                 state.active_run_id = Some(latest.run_id);
             } else {
@@ -3213,6 +3779,20 @@ fn render_service_row(
                     ui.close();
                 }
             });
+            if ui.button("Show Selected in Mini-HUD").clicked() {
+                actions.push(ServicesAction::SetServicesHud {
+                    ids: ids.clone(),
+                    hud: true,
+                });
+                ui.close();
+            }
+            if ui.button("Remove Selected from Mini-HUD").clicked() {
+                actions.push(ServicesAction::SetServicesHud {
+                    ids: ids.clone(),
+                    hud: false,
+                });
+                ui.close();
+            }
             if ui.button("Pin Selected to Top").clicked() {
                 actions.push(ServicesAction::SetServicesPinned {
                     ids: ids.clone(),
@@ -3304,7 +3884,14 @@ fn render_service_row(
                 }
             });
             if ui
-                .button(if svc.pinned { "Unpin" } else { "Pin to Top" })
+                .button(if svc.hud { "Remove from Mini-HUD" } else { "Show in Mini-HUD" })
+                .clicked()
+            {
+                actions.push(ServicesAction::ToggleHud(svc.id.clone()));
+                ui.close();
+            }
+            if ui
+                .button(if svc.pinned { "Unpin from Top" } else { "Pin to Top" })
                 .clicked()
             {
                 actions.push(ServicesAction::TogglePin(svc.id.clone()));
@@ -3371,6 +3958,7 @@ fn render_special_tab(
     is_active_tab: bool,
     tab_bar_h: f32,
     p: &Palette,
+    scroll_to: bool,
 ) -> (bool, bool) {
     let font = if is_active_tab {
         semibold(11.5)
@@ -3380,8 +3968,11 @@ fn render_special_tab(
     let title_fg = if is_active_tab { p.text } else { p.text_dim };
     let title_galley = ui.painter().layout_no_wrap(label.to_string(), font, title_fg);
     let tab_w = (10.0 + 16.0 + title_galley.size().x + 20.0 + 8.0).clamp(86.0, 150.0);
-    let tab_h = tab_bar_h - 4.0;
+    let tab_h = tab_bar_h - 6.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
+    if is_active_tab && scroll_to {
+        ui.scroll_to_rect(rect.expand2(vec2(24.0, 0.0)), None);
+    }
     let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
 
     let bg = if is_active_tab {
@@ -3465,7 +4056,7 @@ fn render_special_tab(
 #[allow(clippy::too_many_arguments)]
 fn render_run_tab_bar(
     ui: &mut Ui,
-    _services_list: &[DevServiceConfig],
+    services_list: &[DevServiceConfig],
     manager: &ServiceManager,
     _snapshot: &PortSnapshot,
     state: &mut ServicesUiState,
@@ -3481,6 +4072,82 @@ fn render_run_tab_bar(
     if state.tab_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.tab_drag = None;
     }
+
+    // Keyboard shortcuts (Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+W / Ctrl+Shift+T), like NightDB.
+    // Skipped while a text field or the integrated terminal owns the keyboard.
+    if !ui.ctx().egui_wants_keyboard_input() && !manager.runs.is_empty() {
+        use egui::{Key, Modifiers};
+        let (back, fwd, close, reopen) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::COMMAND, Key::Tab),
+                i.consume_key(Modifiers::COMMAND, Key::W),
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::T),
+            )
+        });
+        let focused = if state.split_run_id.is_some() && state.split_focus_right {
+            state.split_run_id
+        } else {
+            state.active_run_id
+        };
+        if back || fwd {
+            let ids: Vec<u64> = manager.runs.iter().map(|r| r.run_id).collect();
+            let cur = focused.and_then(|f| ids.iter().position(|&i| i == f)).unwrap_or(0);
+            let n = ids.len();
+            let next = ids[if back { (cur + n - 1) % n } else { (cur + 1) % n }];
+            let other = if state.split_focus_right {
+                state.active_run_id
+            } else {
+                state.split_run_id
+            };
+            if Some(next) != other {
+                if state.split_run_id.is_some() && state.split_focus_right {
+                    state.split_run_id = Some(next);
+                } else {
+                    state.active_run_id = Some(next);
+                }
+                if let Some(r) = manager.run(next) {
+                    state.selected_id = Some(r.service_id.clone());
+                }
+                state.ports_tab_active = false;
+                state.history_tab_active = false;
+                state.ram_tab_active = false;
+            }
+        }
+        if close
+            && let Some(id) = focused
+            && manager.run(id).is_some_and(|r| !r.pinned)
+        {
+            actions.push(ServicesAction::CloseRun(id));
+        }
+        if reopen && let Some(svc_id) = state.closed_run_services.last().cloned() {
+            actions.push(ServicesAction::StartRun(svc_id));
+        }
+    }
+
+    // Group runs by the service's environment/group (first-appearance order).
+    let mut group_order: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, r) in manager.runs.iter().enumerate() {
+        let g = services_list
+            .iter()
+            .find(|s| s.id == r.service_id)
+            .map(|s| normalized_group(&s.group))
+            .unwrap_or_else(|| "Ungrouped".to_string());
+        if let Some(e) = group_order.iter_mut().find(|e| e.0 == g) {
+            e.1.push(i);
+        } else {
+            group_order.push((g, vec![i]));
+        }
+    }
+    let focus_key = (
+        state.active_run_id,
+        state.ports_tab_open && state.ports_tab_active,
+        state.history_tab_open && state.history_tab_active,
+        state.ram_tab_open && state.ram_tab_active,
+        manager.runs.len(),
+    );
+    let scroll_active = state.last_tab_focus != Some(focus_key);
+    state.last_tab_focus = Some(focus_key);
 
     Frame::new()
         .fill(p.panel_bg)
@@ -3498,32 +4165,207 @@ fn render_run_tab_bar(
                 ui.spacing_mut().item_spacing.x = 4.0;
 
                 // Right-pinned controls: Close Ended (N)
-                let right_reserve = if ended_count > 0 { 132.0 } else { 8.0 };
+                let list_w = 60.0 + 34.0 + 34.0;
+                let right_reserve = list_w + if ended_count > 0 { 132.0 } else { 8.0 };
                 let tabs_avail_w = (ui.available_width() - right_reserve).max(80.0);
 
                 ui.allocate_ui_with_layout(
                     vec2(tabs_avail_w, tab_bar_h - 4.0),
-                    Layout::left_to_right(Align::BOTTOM),
+                    Layout::left_to_right(Align::TOP),
                     |ui| {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("svc-run-tabs-scroll")
-                            .auto_shrink([false, false])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .show(ui, |ui| {
+                        widgets::tab_strip(
+                            ui,
+                            "svc-run-tabs-scroll",
+                            tabs_avail_w,
+                            tab_bar_h - 4.0,
+                            |ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
                                 let total_tabs = manager.runs.len();
                                 let special_active = (state.ports_tab_open
                                     && state.ports_tab_active)
-                                    || (state.history_tab_open && state.history_tab_active);
-                                for (idx, run) in manager.runs.iter().enumerate() {
+                                    || (state.history_tab_open && state.history_tab_active)
+                                    || (state.ram_tab_open && state.ram_tab_active);
+                                for (gname, gidx) in &group_order {
+                                    let gcol = color_rgb(state.group_color(gname));
+                                    let lum = 0.299 * gcol.r() as f32
+                                        + 0.587 * gcol.g() as f32
+                                        + 0.114 * gcol.b() as f32;
+                                    let chip_fg = if lum > 155.0 {
+                                        Color32::from_rgb(20, 24, 30)
+                                    } else {
+                                        Color32::from_rgb(248, 250, 252)
+                                    };
+                                    let is_collapsed = state.collapsed_run_groups.contains(gname);
+                                    let chip_text = if is_collapsed {
+                                        format!("{gname} ({})", gidx.len())
+                                    } else {
+                                        gname.clone()
+                                    };
+                                    let chip_galley = layout_single_line_truncated(
+                                        ui.painter(),
+                                        &chip_text,
+                                        semibold(10.5),
+                                        chip_fg,
+                                        140.0,
+                                    );
+                                    let chip_w = chip_galley.size().x + 16.0;
+                                    let (slot, _) = ui.allocate_exact_size(
+                                        vec2(chip_w + 10.0, tab_bar_h - 6.0),
+                                        Sense::hover(),
+                                    );
+                                    let chip_rect = Rect::from_center_size(
+                                        slot.center(),
+                                        vec2(chip_w, 20.0),
+                                    );
+                                    let chip_resp = ui
+                                        .interact(
+                                            chip_rect,
+                                            ui.scope_id().with(("run-group-chip", gname)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(if is_collapsed {
+                                            format!(
+                                                "{gname} ({} tabs hidden) — click to expand, right-click for actions",
+                                                gidx.len()
+                                            )
+                                        } else {
+                                            format!("{gname} — click to collapse, right-click for actions")
+                                        });
+                                    let chip_bg = if chip_resp.hovered() {
+                                        gcol.gamma_multiply(0.85)
+                                    } else if is_collapsed {
+                                        gcol.gamma_multiply(0.7)
+                                    } else {
+                                        gcol
+                                    };
+                                    ui.painter().rect_filled(chip_rect, 6.0, chip_bg);
+                                    ui.painter().galley(
+                                        pos2(
+                                            chip_rect.center().x - chip_galley.size().x * 0.5,
+                                            chip_rect.center().y - chip_galley.size().y * 0.5 - 0.5,
+                                        ),
+                                        chip_galley,
+                                        chip_fg,
+                                    );
+                                    let closable: Vec<u64> = gidx
+                                        .iter()
+                                        .map(|&i| &manager.runs[i])
+                                        .filter(|r| !r.pinned)
+                                        .map(|r| r.run_id)
+                                        .collect();
+                                    let other_closable: Vec<u64> = manager
+                                        .runs
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, r)| !gidx.contains(i) && !r.pinned)
+                                        .map(|(_, r)| r.run_id)
+                                        .collect();
+                                    let mut toggle_group = chip_resp.clicked();
+                                    if chip_resp.middle_clicked() && !closable.is_empty() {
+                                        for id in &closable {
+                                            actions.push(ServicesAction::CloseRun(*id));
+                                        }
+                                        toggle_group = false;
+                                    }
+                                    chip_resp.context_menu(|ui| {
+                                        ui.set_min_width(175.0);
+                                        if ui
+                                            .button(if is_collapsed {
+                                                "Expand Group"
+                                            } else {
+                                                "Collapse Group"
+                                            })
+                                            .clicked()
+                                        {
+                                            toggle_group = true;
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                !closable.is_empty(),
+                                                egui::Button::new("Close Tabs in Group"),
+                                            )
+                                            .clicked()
+                                        {
+                                            for id in &closable {
+                                                actions.push(ServicesAction::CloseRun(*id));
+                                            }
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !other_closable.is_empty(),
+                                                egui::Button::new("Close Other Groups"),
+                                            )
+                                            .clicked()
+                                        {
+                                            for id in &other_closable {
+                                                actions.push(ServicesAction::CloseRun(*id));
+                                            }
+                                            ui.close();
+                                        }
+                                    });
+                                    if toggle_group {
+                                        if is_collapsed {
+                                            state.collapsed_run_groups.remove(gname);
+                                            if let Some(&first) = gidx.first() {
+                                                let run = &manager.runs[first];
+                                                state.active_run_id = Some(run.run_id);
+                                                state.selected_id = Some(run.service_id.clone());
+                                                state.ports_tab_active = false;
+                                                state.history_tab_active = false;
+                                                state.ram_tab_active = false;
+                                            }
+                                        } else {
+                                            state.collapsed_run_groups.insert(gname.clone());
+                                            let active_in_group = state
+                                                .active_run_id
+                                                .is_some_and(|a| gidx.iter().any(|&i| manager.runs[i].run_id == a));
+                                            if active_in_group
+                                                && let Some(other) = manager
+                                                    .runs
+                                                    .iter()
+                                                    .enumerate()
+                                                    .find(|(i, _)| !gidx.contains(i))
+                                                    .map(|(_, r)| r)
+                                            {
+                                                state.active_run_id = Some(other.run_id);
+                                                state.selected_id = Some(other.service_id.clone());
+                                            }
+                                        }
+                                    }
+                                    // Dropping a tab on the chip puts it first in that group.
+                                    if let (Some(drag_id), Some(pos)) = (state.tab_drag, pointer_pos)
+                                        && chip_rect.expand2(vec2(5.0, 0.0)).contains(pos)
+                                        && let Some(&first) = gidx.first()
+                                        && manager.runs[first].run_id != drag_id
+                                    {
+                                        tab_drop = Some((
+                                            manager.runs[first].run_id,
+                                            false,
+                                            chip_rect.right() + 5.0,
+                                        ));
+                                    }
+                                    let g_x0 = chip_rect.left() + 2.0;
+                                    let mut g_x1 = chip_rect.right();
+                                    let g_bottom = slot.bottom();
+                                    let mut g_active: Option<Rect> = None;
+                                    for &idx in gidx.iter().filter(|_| !is_collapsed) {
+                                    let run = &manager.runs[idx];
+                                    let in_split = state.split_run_id.is_some();
+                                    let is_left_run = state.active_run_id == Some(run.run_id);
+                                    let is_right_run = state.split_run_id == Some(run.run_id);
                                     let is_active_tab =
-                                        !special_active && state.active_run_id == Some(run.run_id);
+                                        !special_active && (is_left_run || is_right_run);
+                                    // The pane that does not have focus gets a dimmer outline.
+                                    let unfocused_pane = in_split
+                                        && ((is_left_run && state.split_focus_right)
+                                            || (is_right_run && !state.split_focus_right));
                                     let is_live = run.is_active();
                                     let has_err = run.runtime.has_errors();
                                     let err_n = run.runtime.error_count();
-                                    let accent = color_rgb(run.color);
 
                                     let title = run.tab_title();
                                     let font = if is_active_tab || is_live {
@@ -3538,8 +4380,42 @@ fn render_run_tab_bar(
                                     } else {
                                         p.text_dim
                                     };
-                                    let title_galley =
-                                        ui.painter().layout_no_wrap(title, font, title_fg);
+                                    let title_galley = ui.painter().layout_no_wrap(
+                                        title.clone(),
+                                        font.clone(),
+                                        title_fg,
+                                    );
+
+                                    let timer_col = if is_live {
+                                        if run.runtime.state == DevServiceState::Running {
+                                            p.added
+                                        } else {
+                                            p.modified
+                                        }
+                                    } else {
+                                        p.text_dim.gamma_multiply(0.85)
+                                    };
+                                    let timer_galley = run.runtime.timer_display().map(|t| {
+                                        ui.painter().layout_no_wrap(
+                                            t,
+                                            FontId::monospace(9.8),
+                                            timer_col,
+                                        )
+                                    });
+                                    let timer_pill_w = timer_galley
+                                        .as_ref()
+                                        .map(|g| g.size().x + 8.0)
+                                        .unwrap_or(0.0);
+                                    let timer_reserve = if timer_pill_w > 0.0 {
+                                        timer_pill_w + 5.0
+                                    } else {
+                                        0.0
+                                    };
+                                    if is_live {
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(250),
+                                        );
+                                    }
 
                                     let pin_w = if run.pinned { 14.0 } else { 0.0 };
                                     let icon_w = if run.icon != ServiceIcon::None {
@@ -3547,27 +4423,48 @@ fn render_run_tab_bar(
                                     } else {
                                         0.0
                                     };
-                                    let err_w = if has_err {
-                                        if err_n > 0 { 22.0 } else { 12.0 }
+                                    let err_galley = if has_err {
+                                        let lbl = if err_n > 0 {
+                                            format!("!{err_n}")
+                                        } else {
+                                            "!".to_string()
+                                        };
+                                        Some(ui.painter().layout_no_wrap(
+                                            lbl,
+                                            semibold(9.0),
+                                            p.deleted,
+                                        ))
                                     } else {
-                                        0.0
+                                        None
                                     };
+                                    let err_w = err_galley
+                                        .as_ref()
+                                        .map(|g| g.size().x + 9.0)
+                                        .unwrap_or(0.0);
                                     let close_w = if run.pinned { 0.0 } else { 20.0 };
                                     let tab_w = (12.0
                                         + 14.0
                                         + icon_w
                                         + pin_w
                                         + title_galley.size().x
+                                        + timer_reserve
                                         + err_w
                                         + close_w
                                         + 8.0)
-                                        .clamp(90.0, 260.0);
-                                    let tab_h = tab_bar_h - 4.0;
+                                        .clamp(96.0, 310.0);
+                                    let tab_h = tab_bar_h - 6.0;
                                     let (rect, resp) = ui.allocate_exact_size(
                                         vec2(tab_w, tab_h),
                                         Sense::click_and_drag(),
                                     );
                                     let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+                                    g_x1 = rect.right();
+                                    if is_active_tab {
+                                        g_active = Some(rect);
+                                        if scroll_active {
+                                            ui.scroll_to_rect(rect.expand2(vec2(24.0, 0.0)), None);
+                                        }
+                                    }
 
                                     if resp.drag_started() {
                                         state.tab_drag = Some(run.run_id);
@@ -3585,11 +4482,11 @@ fn render_run_tab_bar(
                                     let bg = if is_active_tab {
                                         p.bg
                                     } else if is_live && hovered {
-                                        p.added.gamma_multiply(0.11)
+                                        gcol.gamma_multiply(0.14)
                                     } else if hovered {
                                         p.hover
                                     } else if is_live {
-                                        p.added.gamma_multiply(0.06)
+                                        gcol.gamma_multiply(0.08)
                                     } else {
                                         p.panel_bg
                                     };
@@ -3601,45 +4498,45 @@ fn render_run_tab_bar(
                                     };
                                     ui.painter().rect_filled(rect, corner, bg);
 
-                                    let border_col = if is_active_tab {
-                                        p.border
+                                    let border_col = if is_active_tab && unfocused_pane {
+                                        gcol.gamma_multiply(0.5)
+                                    } else if is_active_tab {
+                                        gcol
                                     } else if is_live {
-                                        p.added.gamma_multiply(0.28)
+                                        gcol.gamma_multiply(0.4)
                                     } else {
                                         p.border.gamma_multiply(0.55)
                                     };
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        corner,
-                                        Stroke::new(1.0, border_col),
-                                        StrokeKind::Inside,
-                                    );
-
-                                    // Top accent strip: green when running, red when crashed, tab color when active
-                                    let top_accent = if is_live {
-                                        Some(p.added)
-                                    } else if run.runtime.state == DevServiceState::Crashed {
-                                        Some(p.deleted)
-                                    } else if is_active_tab {
-                                        Some(accent)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(ac) = top_accent {
-                                        let strip = Rect::from_min_size(
-                                            rect.min + vec2(3.0, 0.0),
-                                            vec2(rect.width() - 6.0, if is_active_tab { 2.5 } else { 2.0 }),
+                                    if is_active_tab {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            corner,
+                                            Stroke::new(2.0, border_col),
+                                            StrokeKind::Inside,
                                         );
-                                        ui.painter().rect_filled(strip, 1.5, ac);
+                                    } else if !hovered {
+                                        // Chrome-style: inactive tabs have no outline, only a thin divider.
+                                        ui.painter().vline(
+                                            rect.right() - 0.5,
+                                            (rect.top() + 7.0)..=(rect.bottom() - 7.0),
+                                            Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+                                        );
                                     }
 
                                     // Seamless bottom edge for active tab
                                     if is_active_tab {
-                                        let bot = Rect::from_min_size(
-                                            pos2(rect.left() + 1.0, rect.bottom() - 1.5),
-                                            vec2(rect.width() - 2.0, 2.5),
+                                        // Fully erase the outline along the bottom edge (only the
+                                        // sides/top stay colored) so the tab merges with the content.
+                                        let bot = Rect::from_min_max(
+                                            pos2(rect.left() + 2.0, rect.bottom() - 3.0),
+                                            pos2(rect.right() - 2.0, rect.bottom() + 2.0),
                                         );
                                         ui.painter().rect_filled(bot, 0.0, p.bg);
+                                        let side_bot = Rect::from_min_max(
+                                            pos2(rect.left(), rect.bottom() - 1.0),
+                                            pos2(rect.right(), rect.bottom() + 2.0),
+                                        );
+                                        ui.painter().rect_filled(side_bot, 0.0, p.bg);
                                     }
 
                                     let mut x = rect.left() + 10.0;
@@ -3681,13 +4578,6 @@ fn render_run_tab_bar(
                                         x += 13.0;
                                     }
 
-                                    // Title
-                                    ui.painter().galley(
-                                        pos2(x, cy - title_galley.size().y * 0.5),
-                                        title_galley,
-                                        title_fg,
-                                    );
-
                                     let mut rx = rect.right() - 6.0;
                                     // Close button (unpinned tabs only)
                                     let mut close_clicked = false;
@@ -3723,33 +4613,94 @@ fn render_run_tab_bar(
                                         rx -= 19.0;
                                     }
 
-                                    if has_err {
-                                        let lbl = if err_n > 0 {
-                                            format!("!{err_n}")
-                                        } else {
-                                            "!".to_string()
-                                        };
-                                        let eg = ui.painter().layout_no_wrap(lbl, semibold(9.0), p.deleted);
+                                    if let Some(eg) = err_galley {
                                         let ew = eg.size().x + 5.0;
                                         let er = Rect::from_min_size(pos2(rx - ew, cy - 6.5), vec2(ew, 13.0));
                                         ui.painter().rect_filled(er, 3.5, p.deleted.gamma_multiply(0.16));
                                         ui.painter().galley(
-                                            pos2(er.left() + 2.5, cy - eg.size().y * 0.5),
+                                            pos2(er.left() + 2.5, cy - eg.size().y * 0.5 - 0.5),
                                             eg,
                                             p.deleted,
                                         );
+                                        rx -= ew + 4.0;
                                     }
 
+                                    if let Some(tg) = timer_galley {
+                                        let tw = tg.size().x + 8.0;
+                                        let tr = Rect::from_min_size(
+                                            pos2(rx - tw, cy - 7.5),
+                                            vec2(tw, 15.0),
+                                        );
+                                        let tbg = if is_live {
+                                            timer_col.gamma_multiply(0.13)
+                                        } else {
+                                            p.border.gamma_multiply(0.28)
+                                        };
+                                        ui.painter().rect_filled(tr, 4.0, tbg);
+                                        ui.painter().galley(
+                                            pos2(tr.left() + 4.0, cy - tg.size().y * 0.5 - 1.0),
+                                            tg,
+                                            timer_col,
+                                        );
+                                        rx -= tw + 5.0;
+                                    }
+
+                                    // Title (single-line truncated to avoid overlapping timer/badges/close)
+                                    let max_title_w = (rx - x - 2.0).max(16.0);
+                                    let final_title_galley = if title_galley.size().x > max_title_w {
+                                        layout_single_line_truncated(
+                                            ui.painter(),
+                                            &title,
+                                            font,
+                                            title_fg,
+                                            max_title_w,
+                                        )
+                                    } else {
+                                        title_galley
+                                    };
+                                    ui.painter().galley(
+                                        pos2(x, cy - final_title_galley.size().y * 0.5 - 0.5),
+                                        final_title_galley,
+                                        title_fg,
+                                    );
+
                                     if !close_clicked && resp.clicked() {
-                                        state.active_run_id = Some(run.run_id);
+                                        if in_split && state.split_focus_right {
+                                            // Right pane focused: tab goes there; swap if shown on the left.
+                                            if is_left_run {
+                                                state.active_run_id = state.split_run_id;
+                                            }
+                                            state.split_run_id = Some(run.run_id);
+                                        } else {
+                                            if is_right_run {
+                                                state.split_run_id = state.active_run_id;
+                                            }
+                                            state.active_run_id = Some(run.run_id);
+                                        }
                                         state.selected_id = Some(run.service_id.clone());
                                         state.ports_tab_active = false;
                                         state.history_tab_active = false;
+                                        state.ram_tab_active = false;
                                     }
                                     if !close_clicked && resp.middle_clicked() && !run.pinned {
                                         actions.push(ServicesAction::CloseRun(run.run_id));
                                     }
 
+                                    if state.tab_drag.is_none() {
+                                        resp.clone().on_hover_text(format!(
+                                            "{}{}\n{}",
+                                            title,
+                                            if run.pinned { "  (Pinned)" } else { "" },
+                                            gname
+                                        ));
+                                    }
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(if state.tab_drag.is_some() {
+                                            CursorIcon::Grabbing
+                                        } else {
+                                            CursorIcon::PointingHand
+                                        });
+                                    }
                                     resp.context_menu(|ui| {
                                         ui.set_min_width(195.0);
                                         if ui.button("▶  Run Again in New Tab").clicked() {
@@ -3765,9 +4716,40 @@ fn render_run_tab_bar(
                                                 actions.push(ServicesAction::RestartRun(run.run_id));
                                                 ui.close();
                                             }
-                                        } else if ui.button("↻  Re-run in This Tab").clicked() {
+                                        } else if ui.button("▶  Play in This Tab").clicked() {
                                             actions.push(ServicesAction::RestartRun(run.run_id));
                                             ui.close();
+                                        }
+                                        ui.separator();
+                                        if total_tabs > 1 {
+                                            if !is_right_run
+                                                && ui.button("▥  Open in Split Right").clicked()
+                                            {
+                                                if is_left_run {
+                                                    // Keep this run on the left, show another one on the right.
+                                                    state.split_run_id = manager
+                                                        .runs
+                                                        .iter()
+                                                        .map(|r| r.run_id)
+                                                        .find(|&id| id != run.run_id);
+                                                } else {
+                                                    state.split_run_id = Some(run.run_id);
+                                                    if state.active_run_id.is_none() {
+                                                        state.active_run_id = manager
+                                                            .runs
+                                                            .iter()
+                                                            .map(|r| r.run_id)
+                                                            .find(|&id| id != run.run_id);
+                                                    }
+                                                }
+                                                state.split_focus_right = true;
+                                                ui.close();
+                                            }
+                                            if in_split && ui.button("▢  Merge Split Panes").clicked() {
+                                                state.split_run_id = None;
+                                                state.split_focus_right = false;
+                                                ui.close();
+                                            }
                                         }
                                         ui.separator();
                                         if ui
@@ -3847,6 +4829,39 @@ fn render_run_tab_bar(
                                             ui.close();
                                         }
                                     });
+                                    }
+
+                                    // Group-colored continuous underline across the group.
+                                    let (ly0, ly1) = (g_bottom - 3.0, g_bottom - 1.0);
+                                    if is_collapsed {
+                                    } else if let Some(act) = g_active {
+                                        if act.left() + 2.0 > g_x0 {
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_max(pos2(g_x0, ly0), pos2(act.left() + 2.0, ly1)),
+                                                0.0,
+                                                gcol,
+                                            );
+                                        }
+                                        if g_x1 - 2.0 > act.right() - 2.0 {
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_max(pos2(act.right() - 2.0, ly0), pos2(g_x1 - 2.0, ly1)),
+                                                0.0,
+                                                gcol,
+                                            );
+                                        }
+                                    } else {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(pos2(g_x0, ly0), pos2(g_x1 - 2.0, ly1)),
+                                            0.0,
+                                            gcol,
+                                        );
+                                    }
+                                    let (sep, _) = ui.allocate_exact_size(vec2(8.0, tab_bar_h - 6.0), Sense::hover());
+                                    ui.painter().vline(
+                                        sep.center().x,
+                                        (sep.top() + 8.0)..=(sep.bottom() - 8.0),
+                                        Stroke::new(1.0, p.border),
+                                    );
                                 }
 
                                 // Ports tab (opened from activity bar / Ctrl+2 / Ctrl+F / JumpToPort)
@@ -3859,6 +4874,7 @@ fn render_run_tab_bar(
                                         state.ports_tab_active,
                                         tab_bar_h,
                                         p,
+                                        scroll_active,
                                     );
                                     if closed {
                                         state.ports_tab_open = false;
@@ -3866,6 +4882,7 @@ fn render_run_tab_bar(
                                     } else if clicked {
                                         state.ports_tab_active = true;
                                         state.history_tab_active = false;
+                                        state.ram_tab_active = false;
                                     }
                                 }
 
@@ -3879,6 +4896,7 @@ fn render_run_tab_bar(
                                         state.history_tab_active && !state.ports_tab_active,
                                         tab_bar_h,
                                         p,
+                                        scroll_active,
                                     );
                                     if closed {
                                         state.history_tab_open = false;
@@ -3886,6 +4904,31 @@ fn render_run_tab_bar(
                                     } else if clicked {
                                         state.history_tab_active = true;
                                         state.ports_tab_active = false;
+                                        state.ram_tab_active = false;
+                                    }
+                                }
+
+                                // RAM Usage tab (opened from activity bar / Ctrl+4)
+                                if state.ram_tab_open {
+                                    let (clicked, closed) = render_special_tab(
+                                        ui,
+                                        "ram-tab-close",
+                                        "RAM Usage",
+                                        Icon::Cpu,
+                                        state.ram_tab_active
+                                            && !state.ports_tab_active
+                                            && !state.history_tab_active,
+                                        tab_bar_h,
+                                        p,
+                                        scroll_active,
+                                    );
+                                    if closed {
+                                        state.ram_tab_open = false;
+                                        state.ram_tab_active = false;
+                                    } else if clicked {
+                                        state.ram_tab_active = true;
+                                        state.ports_tab_active = false;
+                                        state.history_tab_active = false;
                                     }
                                 }
                             });
@@ -3895,6 +4938,162 @@ fn render_run_tab_bar(
                 // Right-pinned toolbar actions on tab bar
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    // [≡ N] open-tabs list
+                    let n_str = manager.runs.len().to_string();
+                    let (lrect, lresp) =
+                        ui.allocate_exact_size(vec2(60.0 - 8.0, 26.0), Sense::click());
+                    let lresp = lresp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Open tabs");
+                    ui.painter().rect_filled(
+                        lrect,
+                        Radius::MD,
+                        if lresp.hovered() { p.hover } else { p.bg },
+                    );
+                    ui.painter().rect_stroke(
+                        lrect,
+                        Radius::MD,
+                        Stroke::new(1.0, p.border),
+                        StrokeKind::Inside,
+                    );
+                    widgets::paint_list_icon(
+                        ui.painter(),
+                        pos2(lrect.left() + 14.0, lrect.center().y),
+                        if lresp.hovered() { p.text } else { p.text_dim },
+                    );
+                    ui.painter().text(
+                        pos2(lrect.left() + 25.0, lrect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &n_str,
+                        semibold(11.0),
+                        p.text,
+                    );
+                    egui::Popup::menu(&lresp).show(|ui| {
+                        ui.set_min_width(240.0);
+                        for (g_pos, (gname, gidx)) in group_order.iter().enumerate() {
+                            if g_pos > 0 {
+                                ui.separator();
+                            }
+                            let gcol = color_rgb(state.group_color(gname));
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    Rect::from_center_size(dot.center(), vec2(8.0, 8.0)),
+                                    2.0,
+                                    gcol,
+                                );
+                                ui.label(RichText::new(gname).font(semibold(10.5)).color(p.text));
+                            });
+                            for &idx in gidx {
+                                let run = &manager.runs[idx];
+                                let is_act = state.active_run_id == Some(run.run_id);
+                                let label = format!("   {}{}", if is_act { "● " } else { "" }, run.tab_title());
+                                let rt = if is_act {
+                                    RichText::new(label).strong().color(gcol)
+                                } else {
+                                    RichText::new(label)
+                                };
+                                if ui.button(rt).clicked() {
+                                    state.active_run_id = Some(run.run_id);
+                                    state.selected_id = Some(run.service_id.clone());
+                                    state.ports_tab_active = false;
+                                    state.history_tab_active = false;
+                                    state.ram_tab_active = false;
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                    // [▥] split the workbench into two panes
+                    {
+                        let is_split = state.split_run_id.is_some();
+                        let (srect, sresp) =
+                            ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+                        let sresp = sresp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(if is_split {
+                                "Merge Split Panes"
+                            } else {
+                                "Split Right"
+                            });
+                        ui.painter().rect_filled(
+                            srect,
+                            Radius::MD,
+                            if sresp.hovered() { p.hover } else { p.bg },
+                        );
+                        ui.painter().rect_stroke(
+                            srect,
+                            Radius::MD,
+                            Stroke::new(
+                                1.0,
+                                if is_split {
+                                    p.accent.gamma_multiply(0.55)
+                                } else {
+                                    p.border
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        widgets::paint_split_icon(
+                            ui.painter(),
+                            srect.center(),
+                            if is_split {
+                                p.accent
+                            } else if sresp.hovered() {
+                                p.text
+                            } else {
+                                p.text_dim
+                            },
+                            is_split,
+                        );
+                        if sresp.clicked() {
+                            if is_split {
+                                state.split_run_id = None;
+                                state.split_focus_right = false;
+                            } else if manager.runs.len() > 1 {
+                                state.split_run_id = manager
+                                    .runs
+                                    .iter()
+                                    .map(|r| r.run_id)
+                                    .find(|&id| Some(id) != state.active_run_id);
+                                state.split_focus_right = true;
+                            }
+                        }
+                    }
+                    // [+] run another instance of the active/selected service in a new tab
+                    let (arect, aresp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+                    let aresp = aresp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("New tab — run another instance of the selected service");
+                    ui.painter().rect_filled(
+                        arect,
+                        Radius::MD,
+                        if aresp.hovered() { p.hover } else { p.bg },
+                    );
+                    ui.painter().rect_stroke(
+                        arect,
+                        Radius::MD,
+                        Stroke::new(1.0, p.border),
+                        StrokeKind::Inside,
+                    );
+                    widgets::paint_icon(
+                        ui.painter(),
+                        arect.shrink(7.0),
+                        Icon::Plus,
+                        if aresp.hovered() { p.text } else { p.text_dim },
+                    );
+                    if aresp.clicked() {
+                        let svc_id = state
+                            .active_run_id
+                            .and_then(|id| manager.run(id))
+                            .map(|r| r.service_id.clone())
+                            .or_else(|| state.selected_id.clone());
+                        match svc_id {
+                            Some(id) => actions.push(ServicesAction::StartRun(id)),
+                            None => actions.push(ServicesAction::AddNew),
+                        }
+                    }
                     if ended_count > 0 {
                         let lbl = format!("Close Ended ({ended_count})");
                         if toggle_pill(ui, &lbl, false, None, p.deleted)
@@ -3908,6 +5107,34 @@ fn render_run_tab_bar(
             });
         });
 
+    // Drag ghost following the pointer (like NightDB / Chrome).
+    if let (Some(drag_id), Some(pos)) = (state.tab_drag, pointer_pos)
+        && !drag_released
+        && let Some(run) = manager.run(drag_id)
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        egui::Area::new(egui::Id::unique("run-tab-drag-ghost"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pos + vec2(12.0, 10.0))
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(p.panel_bg)
+                    .stroke(Stroke::new(1.0, p.accent))
+                    .corner_radius(Radius::MD)
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(run.tab_title())
+                                .strong()
+                                .size(TextSize::SM)
+                                .color(p.text),
+                        );
+                    });
+            });
+        ui.ctx().request_repaint();
+    }
+
     // Paint vertical drop indicator line while dragging a tab
     if let Some((_target_id, _after, line_x)) = tab_drop {
         let bar_top = ui.cursor().top() - tab_bar_h;
@@ -3916,15 +5143,68 @@ fn render_run_tab_bar(
             Stroke::new(2.5, p.accent),
         );
     }
+    // Dragging onto the right 40% of the content area offers "Split Right".
+    let split_zone = state.last_content_rect.filter(|_| manager.runs.len() > 1).map(|r| {
+        Rect::from_min_max(pos2(r.left() + r.width() * 0.6, r.top()), r.max)
+    });
+    let over_split_zone = state.tab_drag.is_some()
+        && pointer_pos.is_some_and(|pos| split_zone.is_some_and(|z| z.contains(pos)));
+    if over_split_zone && !drag_released && let Some(z) = split_zone {
+        let r = z.shrink(4.0);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("run-tab-split-overlay"),
+        ));
+        painter.rect_filled(r, Radius::MD, p.accent.gamma_multiply(0.14));
+        painter.rect_stroke(
+            r,
+            Radius::MD,
+            Stroke::new(2.0, p.accent.gamma_multiply(0.8)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            "Split Right",
+            semibold(TextSize::SM),
+            p.accent,
+        );
+    }
     if drag_released {
-        if let (Some(drag_id), Some((target_id, after, _))) = (state.tab_drag.take(), tab_drop) {
+        let drag_id = state.tab_drag.take();
+        if over_split_zone && let Some(drag_id) = drag_id {
+            if state.active_run_id == Some(drag_id) {
+                state.split_run_id = manager
+                    .runs
+                    .iter()
+                    .map(|r| r.run_id)
+                    .find(|&id| id != drag_id);
+            } else {
+                state.split_run_id = Some(drag_id);
+            }
+            state.split_focus_right = true;
+        } else if let (Some(drag_id), Some((target_id, after, _))) = (drag_id, tab_drop) {
+            // Dropping into another group moves the service into that group (Chrome-style).
+            let group_of = |run_id: u64| -> Option<&String> {
+                group_order
+                    .iter()
+                    .find(|(_, idxs)| idxs.iter().any(|&i| manager.runs[i].run_id == run_id))
+                    .map(|(g, _)| g)
+            };
+            if let (Some(src_g), Some(dst_g)) = (group_of(drag_id), group_of(target_id))
+                && src_g != dst_g
+                && let Some(run) = manager.run(drag_id)
+            {
+                actions.push(ServicesAction::MoveToGroup {
+                    id: run.service_id.clone(),
+                    group: dst_g.clone(),
+                });
+            }
             actions.push(ServicesAction::MoveRun {
                 run_id: drag_id,
                 target_run_id: target_id,
                 after,
             });
-        } else {
-            state.tab_drag = None;
         }
     }
 }
@@ -4037,7 +5317,6 @@ fn render_run_console_workbench(
         .unwrap_or_default();
     let live_port = all_live_ports.first().copied();
     let runner = run.runner;
-    let dot_color = color_rgb(run.color);
     let logs = rt.snapshot_logs();
 
     // Collect URLs announced in logs so port chips prefer the exact scheme (http vs https).
@@ -4058,8 +5337,6 @@ fn render_run_console_workbench(
     let warn_count = rt.warning_count();
     let pid = rt.pid;
     let exit_code = rt.exit_code;
-    let uptime = rt.uptime_display();
-    let title = run.tab_title();
 
     // Clear "Copied N chars" indicator after 2.2s
     if let Some((at, _)) = state.last_copied_info
@@ -4068,45 +5345,34 @@ fn render_run_console_workbench(
         state.last_copied_info = None;
     }
 
-    // ── Header Row 1: Identity + Status + Live Endpoints + Action Bar ────────
+    // ── Header Row 1: Status + Live Endpoints + PID + Command/Dir + Actions ──
     let row1_resp = Frame::new()
         .fill(p.bg)
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            let row_w = ui.available_width();
+            let row_right = ui.cursor().left() + row_w;
+            let utility_icons = 3
+                + usize::from(live_port.is_some())
+                + usize::from(svc_opt.is_some())
+                + if run.working_dir.trim().is_empty() { 0 } else { 2 };
+            let right_reserve = (utility_icons as f32) * 27.0
+                + 24.0
+                + if status.is_active() { 104.0 } else { 82.0 };
 
-                if !status.is_active() {
-                    let (dr, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(dr.center(), 3.2, dot_color);
-                }
+            ui.allocate_ui_with_layout(
+                vec2(row_w, 26.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                if let Some(vec_icon) = widgets::service_icon_to_icon(run.icon) {
-                    let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
-                    let ic_col = if status.is_active()
-                        || status == DevServiceState::Crashed
-                        || rt.has_errors()
-                    {
-                        dot_color
-                    } else {
-                        p.text_dim
-                    };
-                    widgets::paint_icon(ui.painter(), ir, vec_icon, ic_col);
-                }
-
-                ui.label(
-                    RichText::new(&title)
-                        .font(semibold(14.0))
-                        .color(p.text),
-                );
                 status_pill(ui, status, p);
 
-                let has_meta = !all_live_ports.is_empty() || pid.is_some() || uptime.is_some();
-                if has_meta {
-                    ui.add_space(1.0);
+                if !all_live_ports.is_empty() || pid.is_some() {
+                    ui.add_space(2.0);
                     header_divider(ui, 15.0, p);
-                    ui.add_space(1.0);
+                    ui.add_space(2.0);
                 }
 
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -4141,7 +5407,7 @@ fn render_run_console_workbench(
                     });
                 }
 
-                if (pid.is_some() || uptime.is_some()) && !all_live_ports.is_empty() {
+                if pid.is_some() && !all_live_ports.is_empty() {
                     ui.add_space(3.0);
                 }
                 if let Some(p_id) = pid {
@@ -4157,19 +5423,76 @@ fn render_run_console_workbench(
                             .color(p.text),
                     );
                 }
-                if pid.is_some() && uptime.is_some() {
-                    ui.label(
-                        RichText::new("·")
-                            .size(12.0)
-                            .color(p.text_dim.gamma_multiply(0.6)),
+
+                // Inline runner + command + working dir (bounded to available space before actions)
+                let avail_for_cmd = (row_right - right_reserve - ui.cursor().left() - 10.0).max(0.0);
+                if avail_for_cmd > 64.0 {
+                    ui.add_space(4.0);
+                    header_divider(ui, 15.0, p);
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    runner_badge(ui, runner, p);
+
+                    let cmd_budget = (row_right - right_reserve - ui.cursor().left() - 10.0).max(24.0);
+                    let dir_trimmed = run.working_dir.trim();
+                    let cmd_tooltip = if dir_trimmed.is_empty() {
+                        format!("{}\n\nClick to copy command", run.command)
+                    } else {
+                        format!(
+                            "{}\nin {}\n\nClick to copy command",
+                            run.command, dir_trimmed
+                        )
+                    };
+                    let cmd_galley = layout_single_line_truncated(
+                        ui.painter(),
+                        &run.command,
+                        FontId::monospace(11.0),
+                        p.text,
+                        cmd_budget,
                     );
-                }
-                if let Some(up) = uptime {
-                    ui.label(
-                        RichText::new(up)
-                            .font(FontId::monospace(11.0))
-                            .color(p.text_dim),
+                    let cmd_w = cmd_galley.size().x;
+                    let (cmd_rect, cmd_resp) =
+                        ui.allocate_exact_size(vec2(cmd_w, 20.0), Sense::click());
+                    ui.painter().galley(
+                        pos2(cmd_rect.left(), cmd_rect.center().y - cmd_galley.size().y * 0.5 - 1.0),
+                        cmd_galley,
+                        p.text,
                     );
+                    if cmd_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if cmd_resp.on_hover_text(cmd_tooltip).clicked() {
+                        actions.push(ServicesAction::CopyText {
+                            label: "command",
+                            text: run.command.clone(),
+                        });
+                    }
+
+                    if !dir_trimmed.is_empty() {
+                        let dir_budget = (row_right - right_reserve - ui.cursor().left() - 10.0).max(0.0);
+                        if dir_budget > 55.0 {
+                            let dir_str = format!("in {}", compact_dir(dir_trimmed));
+                            let dir_galley = layout_single_line_truncated(
+                                ui.painter(),
+                                &dir_str,
+                                FontId::proportional(10.5),
+                                p.text_dim,
+                                dir_budget,
+                            );
+                            let dir_w = dir_galley.size().x;
+                            let (dir_rect, dir_resp) =
+                                ui.allocate_exact_size(vec2(dir_w, 20.0), Sense::hover());
+                            ui.painter().galley(
+                                pos2(
+                                    dir_rect.left(),
+                                    dir_rect.center().y - dir_galley.size().y * 0.5 - 0.5,
+                                ),
+                                dir_galley,
+                                p.text_dim,
+                            );
+                            dir_resp.on_hover_text(dir_trimmed);
+                        }
+                    }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4196,33 +5519,14 @@ fn render_run_console_workbench(
                                     actions.push(ServicesAction::OpenBrowser(pe.browser_url()));
                                 }
                                 // Integrated terminal toggle (active highlighted when drawer is open)
-                                let term_btn_active = state.terminal.open;
-                                let (trect, tresp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
-                                if term_btn_active {
-                                    ui.painter().rect_filled(trect, 4.5, p.accent.gamma_multiply(0.18));
-                                    ui.painter().rect_stroke(
-                                        trect,
-                                        4.5,
-                                        Stroke::new(1.0, p.accent.gamma_multiply(0.45)),
-                                        StrokeKind::Inside,
-                                    );
-                                } else if tresp.hovered() {
-                                    ui.painter().rect_filled(trect, 4.5, p.hover);
-                                }
-                                let tfg = if term_btn_active {
-                                    p.accent
-                                } else if tresp.hovered() {
-                                    p.text
-                                } else {
-                                    p.text_dim
-                                };
-                                widgets::paint_icon(ui.painter(), trect.shrink(5.0), Icon::Terminal, tfg);
-                                if tresp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if tresp
-                                    .on_hover_text("Toggle integrated terminal (Ctrl+`)")
-                                    .clicked()
+                                if header_toggle_icon_btn(
+                                    ui,
+                                    Icon::Terminal,
+                                    state.terminal.open,
+                                    "Toggle integrated terminal (Ctrl+`)",
+                                    p,
+                                )
+                                .clicked()
                                 {
                                     let ctx = ui.ctx().clone();
                                     state.terminal.toggle(&ctx, &run.service_id, &run.working_dir);
@@ -4247,6 +5551,18 @@ fn render_run_console_workbench(
                                 if header_icon_btn(ui, Icon::Edit, "Edit service", p).clicked() {
                                     actions.push(ServicesAction::Edit(run.service_id.clone()));
                                 }
+                                if let Some(svc) = svc_opt {
+                                    let hud_tip = if svc.hud {
+                                        "Shown in Mini-HUD · click to remove"
+                                    } else {
+                                        "Show in Mini-HUD"
+                                    };
+                                    if header_toggle_icon_btn(ui, Icon::MiniHud, svc.hud, hud_tip, p)
+                                        .clicked()
+                                    {
+                                        actions.push(ServicesAction::ToggleHud(svc.id.clone()));
+                                    }
+                                }
                             });
                         });
 
@@ -4264,190 +5580,261 @@ fn render_run_console_workbench(
                             if header_stop_button(ui, p).clicked() {
                                 actions.push(ServicesAction::StopRun(run.run_id));
                             }
-                        } else if header_rerun_button(ui, p).clicked() {
+                        } else if header_play_button(ui, p).clicked() {
                             actions.push(ServicesAction::RestartRun(run.run_id));
                         }
                     });
                 });
-            });
+            },
+            );
         });
     bottom_border(ui.painter(), row1_resp.response.rect, p.border);
 
-    // ── Header Row 2: Command preview + Stream filters + LogCat controls ─────
+    // ── Header Row 2: Stream filters + LogCat controls ───────────────────────
+    let render_font_controls = |ui: &mut Ui,
+                                state: &mut ServicesUiState,
+                                actions: &mut Vec<ServicesAction>| {
+        let cur_font = state
+            .view
+            .log_font_size
+            .clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
+        let dec_btn = egui::Button::new(
+            RichText::new("A-")
+                .font(semibold(10.5))
+                .color(if cur_font > MIN_LOG_FONT_SIZE {
+                    p.text
+                } else {
+                    p.text_dim
+                }),
+        )
+        .min_size(vec2(26.0, 20.0))
+        .corner_radius(Radius::SM);
+        if ui
+            .add_enabled(cur_font > MIN_LOG_FONT_SIZE, dec_btn)
+            .on_hover_text("Decrease log font size")
+            .clicked()
+        {
+            state.view.log_font_size =
+                (cur_font - 1.0).clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
+            actions.push(ServicesAction::ViewConfigChanged);
+        }
+        let is_default_font = (cur_font - DEFAULT_LOG_FONT_SIZE).abs() < 0.05;
+        let size_lbl = if (cur_font - cur_font.round()).abs() < 0.05 {
+            format!("{:.0}", cur_font)
+        } else {
+            format!("{:.1}", cur_font)
+        };
+        let size_resp = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(size_lbl)
+                        .font(FontId::monospace(10.5))
+                        .color(if is_default_font {
+                            p.text_dim
+                        } else {
+                            p.accent
+                        }),
+                )
+                .sense(Sense::click()),
+            )
+            .on_hover_text("Log font size (click to reset to 11.5)");
+        if size_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if size_resp.clicked() && !is_default_font {
+            state.view.log_font_size = DEFAULT_LOG_FONT_SIZE;
+            actions.push(ServicesAction::ViewConfigChanged);
+        }
+        let inc_btn = egui::Button::new(
+            RichText::new("A+")
+                .font(semibold(10.5))
+                .color(if cur_font < MAX_LOG_FONT_SIZE {
+                    p.text
+                } else {
+                    p.text_dim
+                }),
+        )
+        .min_size(vec2(26.0, 20.0))
+        .corner_radius(Radius::SM);
+        if ui
+            .add_enabled(cur_font < MAX_LOG_FONT_SIZE, inc_btn)
+            .on_hover_text("Increase log font size")
+            .clicked()
+        {
+            state.view.log_font_size =
+                (cur_font + 1.0).clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
+            actions.push(ServicesAction::ViewConfigChanged);
+        }
+    };
+    let render_log_icon_actions = |ui: &mut Ui, actions: &mut Vec<ServicesAction>| {
+        if widgets::icon_button(ui, Icon::Copy, "Copy all logs").clicked() {
+            let all: String = logs
+                .iter()
+                .map(|l| format!("[{}] {}", l.timestamp.format("%H:%M:%S"), l.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            actions.push(ServicesAction::CopyText {
+                label: "logs",
+                text: all,
+            });
+        }
+        if widgets::icon_button_tinted(
+            ui,
+            Icon::Trash,
+            "Clear logs",
+            Some(p.deleted),
+            false,
+        )
+        .clicked()
+        {
+            actions.push(ServicesAction::ClearRunLogs(run.run_id));
+        }
+    };
+
     let row2_resp = Frame::new()
         .fill(p.panel_bg)
         .inner_margin(Margin::symmetric(14, 7))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                runner_badge(ui, runner, p);
-                let cmd_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(&run.command)
-                            .font(FontId::monospace(11.0))
-                            .color(p.text),
-                    )
-                    .truncate()
-                    .sense(Sense::click()),
-                );
-                if cmd_resp.on_hover_text("Click to copy command").clicked() {
-                    actions.push(ServicesAction::CopyText {
-                        label: "command",
-                        text: run.command.clone(),
-                    });
-                }
-                if !run.working_dir.trim().is_empty() {
-                    ui.label(
-                        RichText::new(format!("in {}", compact_dir(&run.working_dir)))
-                            .size(10.5)
-                            .color(p.text_dim),
-                    )
-                    .on_hover_text(&run.working_dir);
-                }
-            });
+            let avail_w = ui.available_width();
+            ui.set_width(avail_w);
+            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
 
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                for sf in [
-                    LogStreamFilter::All,
-                    LogStreamFilter::Stdout,
-                    LogStreamFilter::Stderr,
-                    LogStreamFilter::System,
-                    LogStreamFilter::Errors,
-                ] {
-                    let active = state.stream_filter == sf;
-                    let accent = match sf {
-                        LogStreamFilter::Stderr | LogStreamFilter::Errors => p.deleted,
-                        _ => p.accent,
-                    };
-                    let lbl = match sf {
-                        LogStreamFilter::Stderr if stderr_count > 0 => {
-                            format!("Stderr ({stderr_count})")
-                        }
-                        LogStreamFilter::Errors if err_count > 0 => {
-                            format!("Errors ({err_count})")
-                        }
-                        _ => sf.label().to_string(),
-                    };
-                    if toggle_pill(ui, &lbl, active, None, accent).clicked() {
-                        state.stream_filter = sf;
-                    }
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if widgets::icon_button_tinted(
+            const SINGLE_ROW_MIN_W: f32 = 860.0;
+            if avail_w >= SINGLE_ROW_MIN_W {
+                ui.horizontal(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    if let Some(next_sf) = log_stream_segmented_filter(
                         ui,
-                        Icon::Trash,
-                        "Clear logs",
-                        Some(p.deleted),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        actions.push(ServicesAction::ClearRunLogs(run.run_id));
+                        state.stream_filter,
+                        stderr_count,
+                        err_count,
+                        p,
+                    ) {
+                        state.stream_filter = next_sf;
                     }
-                    if widgets::icon_button(ui, Icon::Copy, "Copy all logs").clicked() {
-                        let all: String = logs
-                            .iter()
-                            .map(|l| format!("[{}] {}", l.timestamp.format("%H:%M:%S"), l.text))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        actions.push(ServicesAction::CopyText {
-                            label: "logs",
-                            text: all,
-                        });
-                    }
-                    header_divider(ui, 16.0, p);
-                    // Log font size controls (independent of UI zoom): A-  11.5  A+
-                    let cur_font = state
-                        .view
-                        .log_font_size
-                        .clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
-                    let inc_btn = egui::Button::new(
-                        RichText::new("A+")
-                            .font(semibold(10.5))
-                            .color(if cur_font < MAX_LOG_FONT_SIZE {
-                                p.text
-                            } else {
-                                p.text_dim
-                            }),
-                    )
-                    .min_size(vec2(26.0, 20.0))
-                    .corner_radius(Radius::SM);
-                    if ui
-                        .add_enabled(cur_font < MAX_LOG_FONT_SIZE, inc_btn)
-                        .on_hover_text("Increase log font size")
-                        .clicked()
-                    {
-                        state.view.log_font_size =
-                            (cur_font + 1.0).clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
-                        actions.push(ServicesAction::ViewConfigChanged);
-                    }
-                    let is_default_font = (cur_font - DEFAULT_LOG_FONT_SIZE).abs() < 0.05;
-                    let size_lbl = if (cur_font - cur_font.round()).abs() < 0.05 {
-                        format!("{:.0}", cur_font)
-                    } else {
-                        format!("{:.1}", cur_font)
-                    };
-                    let size_resp = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(size_lbl)
-                                    .font(FontId::monospace(10.5))
-                                    .color(if is_default_font {
-                                        p.text_dim
-                                    } else {
-                                        p.accent
-                                    }),
-                            )
-                            .sense(Sense::click()),
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::icon_button_tinted(
+                            ui,
+                            Icon::Trash,
+                            "Clear logs",
+                            Some(p.deleted),
+                            false,
                         )
-                        .on_hover_text("Log font size (click to reset to 11.5)");
-                    if size_resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if size_resp.clicked() && !is_default_font {
-                        state.view.log_font_size = DEFAULT_LOG_FONT_SIZE;
-                        actions.push(ServicesAction::ViewConfigChanged);
-                    }
-                    let dec_btn = egui::Button::new(
-                        RichText::new("A-")
-                            .font(semibold(10.5))
-                            .color(if cur_font > MIN_LOG_FONT_SIZE {
-                                p.text
-                            } else {
-                                p.text_dim
-                            }),
-                    )
-                    .min_size(vec2(26.0, 20.0))
-                    .corner_radius(Radius::SM);
-                    if ui
-                        .add_enabled(cur_font > MIN_LOG_FONT_SIZE, dec_btn)
-                        .on_hover_text("Decrease log font size")
                         .clicked()
-                    {
-                        state.view.log_font_size =
-                            (cur_font - 1.0).clamp(MIN_LOG_FONT_SIZE, MAX_LOG_FONT_SIZE);
-                        actions.push(ServicesAction::ViewConfigChanged);
-                    }
-                    header_divider(ui, 16.0, p);
-                    ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
-                    ui.checkbox(&mut state.copy_on_select, "Copy on select")
-                        .on_hover_text(
+                        {
+                            actions.push(ServicesAction::ClearRunLogs(run.run_id));
+                        }
+                        if widgets::icon_button(ui, Icon::Copy, "Copy all logs").clicked() {
+                            let all: String = logs
+                                .iter()
+                                .map(|l| {
+                                    format!("[{}] {}", l.timestamp.format("%H:%M:%S"), l.text)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            actions.push(ServicesAction::CopyText {
+                                label: "logs",
+                                text: all,
+                            });
+                        }
+                        header_divider(ui, 16.0, p);
+                        // Log font size controls (independent of UI zoom): A-  11.5  A+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            render_font_controls(ui, state, actions);
+                        });
+                        header_divider(ui, 16.0, p);
+                        ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
+                        ui.checkbox(&mut state.copy_on_select, "Copy on select").on_hover_text(
                             "LogCat mode: automatically copy selected text to clipboard on mouse release",
                         );
-                    widgets::clearable_text_edit(
-                        ui,
-                        &mut state.log_filter,
-                        Some(145.0),
-                        |te| te.hint_text("Filter logs…"),
-                    );
+                        widgets::clearable_text_edit(
+                            ui,
+                            &mut state.log_filter,
+                            Some(145.0),
+                            |te| te.hint_text("Filter logs…"),
+                        );
+                    });
                 });
-            });
+            } else {
+                // Narrow layout: stack stream filter and LogCat controls cleanly without overlap.
+                let icons_on_top_row = avail_w >= 400.0;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        if let Some(next_sf) = log_stream_segmented_filter(
+                            ui,
+                            state.stream_filter,
+                            stderr_count,
+                            err_count,
+                            p,
+                        ) {
+                            state.stream_filter = next_sf;
+                        }
+                        if icons_on_top_row {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if widgets::icon_button_tinted(
+                                    ui,
+                                    Icon::Trash,
+                                    "Clear logs",
+                                    Some(p.deleted),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ServicesAction::ClearRunLogs(run.run_id));
+                                }
+                                if widgets::icon_button(ui, Icon::Copy, "Copy all logs").clicked() {
+                                    let all: String = logs
+                                        .iter()
+                                        .map(|l| {
+                                            format!(
+                                                "[{}] {}",
+                                                l.timestamp.format("%H:%M:%S"),
+                                                l.text
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    actions.push(ServicesAction::CopyText {
+                                        label: "logs",
+                                        text: all,
+                                    });
+                                }
+                            });
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
+                        let filter_w = 145.0_f32.min((avail_w - 8.0).max(90.0));
+                        widgets::clearable_text_edit(
+                            ui,
+                            &mut state.log_filter,
+                            Some(filter_w),
+                            |te| te.hint_text("Filter logs…"),
+                        );
+                        ui.checkbox(&mut state.copy_on_select, "Copy on select").on_hover_text(
+                            "LogCat mode: automatically copy selected text to clipboard on mouse release",
+                        );
+                        ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            render_font_controls(ui, state, actions);
+                        });
+                        if !icons_on_top_row {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                render_log_icon_actions(ui, actions);
+                            });
+                        }
+                    });
+                });
+            }
         });
     bottom_border(ui.painter(), row2_resp.response.rect, p.border);
 
@@ -4978,8 +6365,9 @@ fn render_ports_modal(
                             // URL next to port
                             let url_x = lx + port_w + 10.0;
                             let url_max_w = (row_rect.right() - url_x - 36.0).max(60.0);
-                            let url_g = ui.painter().layout(
-                                info.url.clone(),
+                            let url_g = layout_single_line_truncated(
+                                ui.painter(),
+                                &info.url,
                                 FontId::monospace(10.5),
                                 p.accent,
                                 url_max_w,
@@ -4998,8 +6386,9 @@ fn render_ports_modal(
                             if !info.live_in_snapshot {
                                 meta.push_str("  ·  from logs");
                             }
-                            let meta_g = ui.painter().layout(
-                                meta,
+                            let meta_g = layout_single_line_truncated(
+                                ui.painter(),
+                                &meta,
                                 FontId::proportional(10.0),
                                 p.text_dim,
                                 (row_rect.right() - lx - 36.0).max(60.0),

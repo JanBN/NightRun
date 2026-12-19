@@ -1,6 +1,6 @@
 //! Painted widgets, crisp vector icons, sparklines, badges, and text highlight helpers.
 use crate::fonts::semibold;
-use crate::theme::{Palette, Radius, TextSize};
+use crate::theme::{FILTER_ACTIVE, Palette, Radius, TextSize};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Color32, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
@@ -61,6 +61,7 @@ pub enum Icon {
     Bug,
     Rocket,
     Layers,
+    MiniHud,
 }
 
 /// Map a configurable `ServiceIcon` to a vector `Icon`, or `None` for the default.
@@ -508,6 +509,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(-5.2, 1.0), (0.0, 3.6), (5.2, 1.0)]);
             line(&[(-5.2, 3.2), (0.0, 5.6), (5.2, 3.2)]);
         }
+        Icon::MiniHud => {
+            // Picture-in-picture icon: outer frame + tiny solid floating badge in bottom-right.
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(11.0, 9.0)),
+                1.5,
+                thin,
+                StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(at(0.2, -0.2), at(4.4, 3.4)),
+                1.0,
+                color,
+            );
+        }
     }
 }
 
@@ -736,7 +751,21 @@ pub fn clearable_text_edit(
     };
     let mut te = egui::TextEdit::singleline(text).desired_width(w);
     te = configure(te);
-    let resp = ui.add(te);
+    let mut resp = ui.add(te);
+    if !text.trim().is_empty() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(1.5),
+            Radius::MD + 1.5,
+            Stroke::new(3.0, FILTER_ACTIVE.gamma_multiply(0.28)),
+            StrokeKind::Middle,
+        );
+        ui.painter().rect_stroke(
+            resp.rect,
+            Radius::MD,
+            Stroke::new(2.0, FILTER_ACTIVE),
+            StrokeKind::Middle,
+        );
+    }
     if !text.is_empty() {
         let x_rect = Rect::from_center_size(
             pos2(resp.rect.right() - 12.0, resp.rect.center().y),
@@ -752,6 +781,7 @@ pub fn clearable_text_edit(
         );
         if x_resp.pointer().clicked() {
             text.clear();
+            resp.mark_changed();
         }
     }
     resp
@@ -816,4 +846,167 @@ pub fn sparkline(ui: &mut Ui, values: &[f32], max_hint: f32, color: Color32, hei
             .add(Shape::convex_polygon(poly, color.gamma_multiply(0.14), Stroke::NONE));
     }
     ui.painter().add(Shape::line(pts, Stroke::new(1.5, color)));
+}
+
+fn tab_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 3.0,
+        floating_width: 3.0,
+        handle_min_length: 20.0,
+        bar_inner_margin: 0.0,
+        bar_outer_margin: 1.0,
+        floating_allocated_width: 0.0,
+        ..egui::style::ScrollStyle::floating()
+    }
+}
+
+fn paint_chevron(painter: &Painter, c: Pos2, direction: f32, color: Color32) {
+    let dx = 2.5 * direction;
+    let dy = 3.5;
+    let stroke = Stroke::new(1.4, color);
+    painter.line_segment([pos2(c.x - dx, c.y - dy), pos2(c.x + dx, c.y)], stroke);
+    painter.line_segment([pos2(c.x + dx, c.y), pos2(c.x - dx, c.y + dy)], stroke);
+}
+
+/// Draw a compact 3-line list icon (`≡`) centered at `c`.
+pub fn paint_split_icon(painter: &Painter, c: Pos2, color: Color32, split_active: bool) {
+    let stroke = Stroke::new(1.25, color);
+    let r = Rect::from_center_size(c, vec2(12.0, 10.0));
+    if split_active {
+        let right_half = Rect::from_min_max(pos2(c.x, r.top()), r.max);
+        painter.rect_filled(
+            right_half,
+            egui::CornerRadius::same(1),
+            color.gamma_multiply(0.28),
+        );
+    }
+    painter.rect_stroke(
+        r,
+        egui::CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment([pos2(c.x, r.top() + 1.0), pos2(c.x, r.bottom() - 1.0)], stroke);
+}
+
+pub fn paint_list_icon(painter: &Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    for dy in [-3.0, 0.0, 3.0] {
+        painter.line_segment(
+            [pos2(c.x - 4.5, c.y + dy), pos2(c.x + 4.5, c.y + dy)],
+            stroke,
+        );
+    }
+}
+
+/// Rounded tab strip with `<` `>` scroll buttons, mouse-wheel scrolling and a thin scrollbar
+/// (ported from NightDB). Returns the visible viewport rect.
+pub fn tab_strip(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    tab_h: f32,
+    add_tabs: impl FnOnce(&mut Ui),
+) -> Rect {
+    let p = Palette::of(ui);
+    let ctx = ui.ctx().clone();
+    let bar_radius = egui::CornerRadius::same(8);
+    let button_w = 26.0;
+    let scroll_step = 160.0;
+
+    let (bar, _) = ui.allocate_exact_size(vec2(width, tab_h), Sense::hover());
+    ui.painter().rect_filled(bar, bar_radius, p.panel_bg);
+
+    let key = ui.make_persistent_id(id_salt);
+    let content_key = key.with("content_w");
+    let offset_x = ctx
+        .data_mut(|d| d.get_temp::<egui::Id>(key))
+        .and_then(|id| egui::scroll_area::State::load(&ctx, id))
+        .map_or(0.0, |state| state.clamped_offset().x);
+    let content_w: f32 = ctx.data_mut(|d| d.get_temp(content_key).unwrap_or(0.0));
+    let viewport_w = (width - button_w * 2.0 - 2.0).max(40.0);
+
+    let left = Rect::from_min_size(bar.min, vec2(button_w, tab_h));
+    let right = Rect::from_min_size(
+        pos2(bar.right() - button_w, bar.top()),
+        vec2(button_w, tab_h),
+    );
+    let mut delta = 0.0;
+    for (rect, direction, enabled) in [
+        (left, -1.0_f32, offset_x > 0.5),
+        (right, 1.0_f32, offset_x < (content_w - viewport_w).max(0.0) - 0.5),
+    ] {
+        let response = ui
+            .interact(rect, key.with(("scroll", direction > 0.0)), Sense::click())
+            .on_hover_cursor(if enabled {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Default
+            })
+            .on_hover_text(if direction < 0.0 {
+                "Scroll tabs left"
+            } else {
+                "Scroll tabs right"
+            });
+        let hovered = enabled && response.hovered();
+        if hovered {
+            let corners = if direction < 0.0 {
+                egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }
+            } else {
+                egui::CornerRadius { nw: 0, sw: 0, ne: 8, se: 8 }
+            };
+            ui.painter().rect_filled(rect, corners, p.hover);
+        }
+        let color = if !enabled {
+            p.text_dim.gamma_multiply(0.35)
+        } else if hovered {
+            p.text
+        } else {
+            p.text_dim
+        };
+        paint_chevron(ui.painter(), rect.center(), direction, color);
+        let edge = if direction < 0.0 { rect.right() } else { rect.left() };
+        ui.painter()
+            .vline(edge, bar.y_range(), Stroke::new(1.0, p.border));
+        if enabled && response.clicked() {
+            delta = -direction * scroll_step;
+        }
+    }
+
+    let middle = Rect::from_min_size(
+        pos2(left.right() + 1.0, bar.top() + 1.0),
+        vec2(viewport_w, (tab_h - 2.0).max(1.0)),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(middle)
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+    );
+    child.set_clip_rect(middle.intersect(ui.clip_rect()));
+    child.spacing_mut().scroll = tab_scroll_style();
+    let output = egui::ScrollArea::horizontal()
+        .id_salt(id_salt)
+        .show(&mut child, |ui| {
+            if delta != 0.0 {
+                ui.scroll_with_delta(vec2(delta, 0.0));
+            }
+            if ui.rect_contains_pointer(middle) {
+                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                if dy.abs() > 0.0 {
+                    ui.scroll_with_delta(vec2(dy, 0.0));
+                }
+            }
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                add_tabs(ui);
+            });
+        });
+    ctx.data_mut(|d| {
+        d.insert_temp(key, output.id);
+        d.insert_temp(content_key, output.content_size.x);
+    });
+
+    ui.painter()
+        .rect_stroke(bar, bar_radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    output.inner_rect
 }

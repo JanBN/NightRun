@@ -11,6 +11,7 @@ mod markdown;
 mod mini_hud;
 mod open_vsx;
 mod ports_view;
+mod process_explorer;
 mod quick_open;
 mod ram_view;
 mod services_view;
@@ -42,6 +43,7 @@ use crate::command_palette::CommandPalette;
 use crate::dialogs::{ConfirmKillDialog, GroupDialog, ServiceDialog};
 use crate::hotkey::GlobalHotkeyManager;
 use crate::import_dialog::ImportDialog;
+use crate::process_explorer::ProcessExplorerDialog;
 use crate::quick_open::QuickOpen;
 use crate::ram_view::RamUiState;
 use crate::services_view::ServicesUiState;
@@ -76,9 +78,11 @@ pub struct NightPortsApp {
     pub command_palette: Option<CommandPalette>,
     pub quick_open: Option<QuickOpen>,
     pub confirm_kill: Option<ConfirmKillDialog>,
+    pub confirm_delete: Option<(String, Vec<services_view::ServicesAction>)>,
     pub service_dialog: Option<ServiceDialog>,
     pub group_dialog: Option<GroupDialog>,
     pub import_dialog: Option<ImportDialog>,
+    pub process_explorer: Option<ProcessExplorerDialog>,
     pub chord_k_until: Option<Instant>,
     pub active_view: ActiveView,
     pub snapshot: PortSnapshot,
@@ -93,6 +97,8 @@ pub struct NightPortsApp {
     pub hotkey_mgr: GlobalHotkeyManager,
     pub saved_full_window_size: Option<[f32; 2]>,
     pub mini_hud_applied: bool,
+    pub mini_hud_state: mini_hud::MiniHudState,
+    pub mini_hud_sync_frames: u8,
     pub services: Vec<DevServiceConfig>,
     pub service_mgr: ServiceManager,
     pub services_ui: ServicesUiState,
@@ -171,9 +177,11 @@ impl NightPortsApp {
             command_palette: None,
             quick_open: None,
             confirm_kill: None,
+            confirm_delete: None,
             service_dialog: None,
             group_dialog: None,
             import_dialog: None,
+            process_explorer: None,
             chord_k_until: None,
             active_view: ActiveView::Services,
             snapshot: PortSnapshot::default(),
@@ -188,6 +196,8 @@ impl NightPortsApp {
             hotkey_mgr,
             saved_full_window_size,
             mini_hud_applied: !mini_hud_start,
+            mini_hud_state: mini_hud::MiniHudState::default(),
+            mini_hud_sync_frames: 0,
             services,
             service_mgr: ServiceManager::new(),
             services_ui: ServicesUiState::with_view(services_view_cfg),
@@ -241,9 +251,15 @@ impl NightPortsApp {
             self.snapshot = next;
         }
 
-        self.service_mgr.poll(&self.services);
+        self.service_mgr.poll(&self.services, &self.snapshot);
 
         if self.hotkey_mgr.poll_triggered() {
+            // In Mini-HUD mode the hotkey switches straight to the full view.
+            if self.settings.mini_hud_mode {
+                self.settings.mini_hud_mode = false;
+                self.settings.save();
+                self.apply_mini_hud_viewport(_ctx);
+            }
             _ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             _ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -252,15 +268,30 @@ impl NightPortsApp {
 
     pub fn apply_mini_hud_viewport(&mut self, ctx: &egui::Context) {
         if self.settings.mini_hud_mode {
-            if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
-                if rect.width() > 450.0 {
+            let (is_max, outer_rect) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.maximized.unwrap_or(false), vp.outer_rect)
+            });
+            if !is_max {
+                if let Some(rect) = outer_rect
+                    && rect.width() > 450.0
+                {
                     self.saved_full_window_size = Some([rect.width(), rect.height()]);
                 }
             }
+            self.mini_hud_state.reset_collapsed();
+            // Keep Mini-HUD at exact 1:1 scale so InnerSize and pointer hit-testing match cleanly.
+            ctx.set_zoom_factor(1.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                mini_hud::MINI_HUD_ICON_SIZE[0],
+                mini_hud::MINI_HUD_ICON_SIZE[1],
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                mini_hud::MINI_HUD_SIZE[0],
-                mini_hud::MINI_HUD_SIZE[1],
+                mini_hud::MINI_HUD_ICON_SIZE[0],
+                mini_hud::MINI_HUD_ICON_SIZE[1],
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 if self.settings.mini_hud_always_on_top {
@@ -269,13 +300,24 @@ impl NightPortsApp {
                     egui::WindowLevel::Normal
                 },
             ));
+            // Re-sync InnerSize after Win32 removes the titlebar so client/pointer coords match.
+            self.mini_hud_sync_frames = 3;
         } else {
+            ctx.set_zoom_factor(self.settings.ui_scale.clamp(0.80, 1.50));
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                860.0, 520.0,
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
             let [w, h] = self.saved_full_window_size.unwrap_or([1280.0, 800.0]);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+            if self.settings.window_maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            self.mini_hud_sync_frames = 0;
         }
         self.mini_hud_applied = true;
     }
@@ -328,9 +370,11 @@ impl NightPortsApp {
             || self.quick_open.is_some()
             || self.theme_picker.is_some()
             || self.confirm_kill.is_some()
+            || self.confirm_delete.is_some()
             || self.service_dialog.is_some()
             || self.group_dialog.is_some()
             || self.import_dialog.is_some()
+            || self.process_explorer.is_some()
     }
 
     pub fn toast(&mut self, is_err: bool, msg: impl Into<String>) {
@@ -376,17 +420,31 @@ fn load_brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 fn main() -> eframe::Result<()> {
     let settings = AppSettings::load();
-    let initial_size = settings.window_size.unwrap_or([1380.0, 860.0]);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([initial_size[0].max(640.0), initial_size[1].max(420.0)])
-        .with_min_inner_size([860.0, 520.0])
-        .with_title("NightPorts");
-    if let Some(pos) = settings.window_pos {
-        viewport = viewport.with_position([pos[0], pos[1]]);
-    }
-    if settings.window_maximized {
-        viewport = viewport.with_maximized(true);
-    }
+    let mut viewport = if settings.mini_hud_mode {
+        let mut vp = egui::ViewportBuilder::default()
+            .with_inner_size(mini_hud::MINI_HUD_ICON_SIZE)
+            .with_min_inner_size(mini_hud::MINI_HUD_ICON_SIZE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_title("NightPorts");
+        if settings.mini_hud_always_on_top {
+            vp = vp.with_always_on_top();
+        }
+        vp
+    } else {
+        let initial_size = settings.window_size.unwrap_or([1380.0, 860.0]);
+        let mut vp = egui::ViewportBuilder::default()
+            .with_inner_size([initial_size[0].max(640.0), initial_size[1].max(420.0)])
+            .with_min_inner_size([860.0, 520.0])
+            .with_title("NightPorts");
+        if let Some(pos) = settings.window_pos {
+            vp = vp.with_position([pos[0], pos[1]]);
+        }
+        if settings.window_maximized {
+            vp = vp.with_maximized(true);
+        }
+        vp
+    };
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

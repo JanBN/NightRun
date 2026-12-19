@@ -399,10 +399,11 @@ pub fn show_import_dialog(
 
                         // Row 1: Search + type chips + hide duplicates
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.search)
-                                    .desired_width(210.0)
-                                    .hint_text("Filter name, path, command…"),
+                            widgets::clearable_text_edit(
+                                ui,
+                                &mut dlg.search,
+                                Some(210.0),
+                                |te| te.hint_text("Filter name, path, command…"),
                             );
                             ui.add_space(4.0);
                             if filter_chip(ui, "All", dlg.runner_filter.is_none(), &p).clicked() {

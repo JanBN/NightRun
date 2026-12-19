@@ -325,12 +325,12 @@ fn query_all_sockets() -> (Vec<RawSocketEntry>, Option<String>) {
 }
 
 #[cfg(windows)]
-fn snapshot_process_list() -> HashMap<u32, ProcessInfo> {
+pub(crate) fn snapshot_process_list() -> HashMap<u32, ProcessInfo> {
     win::snapshot_processes()
 }
 
 #[cfg(not(windows))]
-fn snapshot_process_list() -> HashMap<u32, ProcessInfo> {
+pub(crate) fn snapshot_process_list() -> HashMap<u32, ProcessInfo> {
     HashMap::new()
 }
 

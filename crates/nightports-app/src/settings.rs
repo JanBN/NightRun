@@ -410,7 +410,7 @@ pub fn render_settings_modal(
                         });
                     });
                     ui.label(
-                        RichText::new("Switches NightPorts into a tiny floating pill with pinned services, live RAM/CPU, and quick restart. Only toggled here in Settings.")
+                        RichText::new("Shrinks NightPorts into a tiny draggable status icon. Hover or click to expand and start/stop services; click \"Full\" or right-click to return.")
                             .size(TextSize::XS)
                             .color(p.text_dim),
                     );

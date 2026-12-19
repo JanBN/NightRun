@@ -22,6 +22,7 @@ use crate::import_dialog::{self, ImportDialog, ImportDialogResult};
 use crate::inspector::{self, InspectorAction};
 use crate::mini_hud::{self, MiniHudAction};
 use crate::ports_view::{self, PortsAction};
+use crate::process_explorer::{self, ProcessExplorerAction, ProcessExplorerDialog};
 use crate::quick_open::{self, QuickOpen, QuickPick};
 use crate::ram_view::{self, RamAction};
 use crate::services_view::{self, ServicesAction};
@@ -57,11 +58,21 @@ impl NightPortsApp {
                 && !self.services_ui.ports_tab_active)
     }
 
+    fn is_ram_visible(&self) -> bool {
+        self.active_view == ActiveView::Ram
+            || (self.active_view == ActiveView::Services
+                && self.services_ui.ram_tab_open
+                && self.services_ui.ram_tab_active
+                && !self.services_ui.ports_tab_active
+                && !self.services_ui.history_tab_active)
+    }
+
     fn open_ports_tab(&mut self) {
         self.active_view = ActiveView::Services;
         self.services_ui.ports_tab_open = true;
         self.services_ui.ports_tab_active = true;
         self.services_ui.history_tab_active = false;
+        self.services_ui.ram_tab_active = false;
     }
 
     fn open_history_tab(&mut self) {
@@ -69,6 +80,52 @@ impl NightPortsApp {
         self.services_ui.history_tab_open = true;
         self.services_ui.history_tab_active = true;
         self.services_ui.ports_tab_active = false;
+        self.services_ui.ram_tab_active = false;
+    }
+
+    fn open_ram_tab(&mut self) {
+        self.active_view = ActiveView::Services;
+        self.services_ui.ram_tab_open = true;
+        self.services_ui.ram_tab_active = true;
+        self.services_ui.ports_tab_active = false;
+        self.services_ui.history_tab_active = false;
+    }
+
+    fn dispatch_ram(&mut self, actions: Vec<RamAction>) {
+        for act in actions {
+            match act {
+                RamAction::OpenProcessExplorer { label, pids } => {
+                    self.process_explorer = Some(match label {
+                        Some(lbl) => ProcessExplorerDialog::open_scoped(lbl, pids),
+                        None => ProcessExplorerDialog::open_all(),
+                    });
+                }
+                RamAction::KillPid(pid) => {
+                    self.kill_pid_from_explorer(pid, false);
+                }
+            }
+        }
+    }
+
+    fn kill_pid_from_explorer(&mut self, pid: u32, kill_tree: bool) {
+        if let Some(entry) = self
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.pid == pid)
+            .cloned()
+        {
+            self.request_kill(entry, kill_tree);
+        } else if let Some(info) = self.snapshot.processes.get(&pid).cloned() {
+            self.request_kill_raw(
+                pid,
+                info.name,
+                None,
+                info.is_system,
+                info.is_elevated,
+                kill_tree,
+            );
+        }
     }
 
     pub fn frame(&mut self, ui: &mut Ui) {
@@ -79,9 +136,19 @@ impl NightPortsApp {
         }
 
         if self.settings.mini_hud_mode {
+            if self.mini_hud_sync_frames > 0 {
+                self.mini_hud_sync_frames -= 1;
+                if let Some(sz) = self.mini_hud_state.last_applied_size {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        sz[0], sz[1],
+                    )));
+                }
+                ctx.request_repaint();
+            }
             let mut hud_actions = Vec::new();
             mini_hud::show(
                 ui,
+                &mut self.mini_hud_state,
                 &self.snapshot,
                 &self.services,
                 &self.service_mgr,
@@ -97,19 +164,47 @@ impl NightPortsApp {
                     }
                     MiniHudAction::StartService(id) => {
                         if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
-                            match self.service_mgr.start(&cfg) {
-                                Ok(_) => self.toast(false, format!("Started '{}'.", cfg.name)),
+                            match self.service_mgr.start_or_reuse_run(&cfg, &self.snapshot) {
+                                Ok(run_id) => {
+                                    self.services_ui.active_run_id = Some(run_id);
+                                    self.toast(false, format!("Started '{}'.", cfg.name));
+                                }
                                 Err(e) => self.toast(true, e),
                             }
                         }
                     }
+                    MiniHudAction::OpenService(id) => {
+                        self.settings.mini_hud_mode = false;
+                        self.settings.save();
+                        self.apply_mini_hud_viewport(&ctx);
+                        self.active_view = ActiveView::Services;
+                        self.services_ui.ports_tab_active = false;
+                        self.services_ui.history_tab_active = false;
+                        self.services_ui.ram_tab_active = false;
+                        self.services_ui.selected_id = Some(id);
+                    }
                     MiniHudAction::StopService(id) => {
                         self.service_mgr.stop(&id, &self.snapshot);
                     }
+                    MiniHudAction::StopAll => {
+                        let active_ids: Vec<String> = self
+                            .service_mgr
+                            .runs
+                            .iter()
+                            .filter(|r| r.is_active())
+                            .map(|r| r.service_id.clone())
+                            .collect();
+                        for id in active_ids {
+                            self.service_mgr.stop(&id, &self.snapshot);
+                        }
+                    }
                     MiniHudAction::RestartService(id) => {
                         if let Some(cfg) = self.services.iter().find(|s| s.id == id).cloned() {
-                            match self.service_mgr.restart(&cfg, &self.snapshot) {
-                                Ok(_) => self.toast(false, format!("Restarted '{}'.", cfg.name)),
+                            match self.service_mgr.restart_latest_run(&cfg, &self.snapshot) {
+                                Ok(run_id) => {
+                                    self.services_ui.active_run_id = Some(run_id);
+                                    self.toast(false, format!("Restarted '{}'.", cfg.name));
+                                }
                                 Err(e) => self.toast(true, e),
                             }
                         }
@@ -198,6 +293,7 @@ impl NightPortsApp {
                         ActiveView::Services => {
                             let mut actions = Vec::new();
                             let mut ports_actions = Vec::new();
+                            let mut ram_actions = Vec::new();
                             let mut clear_history = false;
                             let filtered =
                                 filter::filter_and_sort(&self.snapshot.entries, &self.filter);
@@ -209,11 +305,14 @@ impl NightPortsApp {
                             let port_history = &self.port_history;
                             let history_filter = &mut self.history_filter;
                             let history_dev_only = &mut self.history_dev_only;
+                            let ram_ui = &mut self.ram_ui;
+                            let snapshot = &self.snapshot;
+                            let services = &self.services;
                             services_view::show(
                                 ui,
-                                &self.services,
+                                services,
                                 &self.service_mgr,
-                                &self.snapshot,
+                                snapshot,
                                 &mut self.services_ui,
                                 &mut actions,
                                 |ui| {
@@ -237,9 +336,19 @@ impl NightPortsApp {
                                         &mut clear_history,
                                     );
                                 },
+                                |ui| {
+                                    ram_view::show(
+                                        ui,
+                                        snapshot,
+                                        services,
+                                        ram_ui,
+                                        &mut ram_actions,
+                                    );
+                                },
                             );
                             self.dispatch_services(actions, &ctx);
                             self.dispatch_ports(ports_actions, &ctx);
+                            self.dispatch_ram(ram_actions);
                             if clear_history {
                                 self.port_history.clear();
                                 self.toast(false, "Cleared session port history.");
@@ -268,25 +377,7 @@ impl NightPortsApp {
                                 &mut self.ram_ui,
                                 &mut ram_actions,
                             );
-                            for act in ram_actions {
-                                match act {
-                                    RamAction::SelectPid(pid) => {
-                                        if let Some(entry) =
-                                            self.snapshot.entries.iter().find(|e| e.pid == pid)
-                                        {
-                                            self.selected_key = Some(entry.key());
-                                            self.open_ports_tab();
-                                        }
-                                    }
-                                    RamAction::KillPid(pid) => {
-                                        if let Some(entry) =
-                                            self.snapshot.entries.iter().find(|e| e.pid == pid).cloned()
-                                        {
-                                            self.request_kill(entry, false);
-                                        }
-                                    }
-                                }
-                            }
+                            self.dispatch_ram(ram_actions);
                         }
                     }
                 }
@@ -329,6 +420,8 @@ impl NightPortsApp {
                 "Ports".to_string()
             } else if self.is_history_visible() {
                 "History".to_string()
+            } else if self.is_ram_visible() {
+                "RAM Usage".to_string()
             } else {
                 match self.active_view {
                     ActiveView::Ports => "Ports".to_string(),
@@ -373,6 +466,28 @@ impl NightPortsApp {
                     let next = self.settings.theme_mode.next();
                     self.settings.set_theme_mode(next);
                     apply_current_theme(&ctx, &self.settings);
+                }
+
+                if widgets::icon_button(
+                    ui,
+                    Icon::MiniHud,
+                    "Switch to compact Mini-HUD mode",
+                )
+                .clicked()
+                {
+                    self.settings.mini_hud_mode = true;
+                    self.settings.save();
+                    self.apply_mini_hud_viewport(&ctx);
+                }
+
+                if widgets::icon_button(
+                    ui,
+                    Icon::Layers,
+                    "Open Process Explorer (All Processes Tree)",
+                )
+                .clicked()
+                {
+                    self.process_explorer = Some(ProcessExplorerDialog::open_all());
                 }
 
                 ui.add_space(4.0);
@@ -443,7 +558,7 @@ impl NightPortsApp {
                 ),
                 (ActiveView::Ports, Icon::Network, "Ports Table in Tab (Ctrl+2)"),
                 (ActiveView::History, Icon::History, "Session History in Tab (Ctrl+3)"),
-                (ActiveView::Ram, Icon::Cpu, "RAM Usage Treemap (Ctrl+4)"),
+                (ActiveView::Ram, Icon::Cpu, "RAM Usage in Tab (Ctrl+4)"),
             ];
             for (view, icon, tip) in items {
                 let active = if self.theme_browser.open {
@@ -455,9 +570,10 @@ impl NightPortsApp {
                             self.active_view == ActiveView::Services
                                 && !self.is_ports_visible()
                                 && !self.is_history_visible()
+                                && !self.is_ram_visible()
                         }
                         ActiveView::History => self.is_history_visible(),
-                        ActiveView::Ram => self.active_view == ActiveView::Ram,
+                        ActiveView::Ram => self.is_ram_visible(),
                     }
                 };
                 let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
@@ -495,7 +611,7 @@ impl NightPortsApp {
                             self.open_history_tab();
                         }
                         ActiveView::Ram => {
-                            self.active_view = ActiveView::Ram;
+                            self.open_ram_tab();
                         }
                     }
                     if self.theme_browser.open {
@@ -736,6 +852,7 @@ impl NightPortsApp {
             self.active_view = ActiveView::Services;
             self.services_ui.ports_tab_active = false;
             self.services_ui.history_tab_active = false;
+            self.services_ui.ram_tab_active = false;
         }
         if v2 {
             self.open_ports_tab();
@@ -744,7 +861,7 @@ impl NightPortsApp {
             self.open_history_tab();
         }
         if v4 {
-            self.active_view = ActiveView::Ram;
+            self.open_ram_tab();
         }
 
         // Table keyboard navigation (when search input doesn't own focus)
@@ -782,6 +899,50 @@ impl NightPortsApp {
                 && let Some(entry) = self.snapshot.entries.iter().find(|e| e.key() == key).cloned()
             {
                 self.request_kill(entry, del_tree);
+            }
+        }
+
+        // Ctrl+A / Delete in the Services sidebar (groups and services together).
+        if self.active_view == ActiveView::Services
+            && !self.services_ui.ports_tab_active
+            && !self.services_ui.history_tab_active
+            && !self.services_ui.ram_tab_active
+            && !ctx.egui_wants_keyboard_input()
+        {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::A)) {
+                self.services_ui.select_all(&self.services);
+            }
+            if (self.services_ui.has_multi_selection() || self.services_ui.selected_id.is_some())
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+            {
+                let mut actions = Vec::new();
+                if !self.services_ui.has_multi_selection() {
+                    let id = self.services_ui.selected_id.clone().unwrap_or_default();
+                    actions.push(ServicesAction::Delete(id));
+                } else {
+                    let mut ids: Vec<String> =
+                        self.services_ui.selected_services.iter().cloned().collect();
+                    ids.sort();
+                    let mut names: Vec<String> =
+                        self.services_ui.selected_groups.iter().cloned().collect();
+                    names.sort();
+                    if !ids.is_empty() {
+                        actions.push(ServicesAction::DeleteServices(ids));
+                    }
+                    if !names.is_empty() {
+                        actions.push(ServicesAction::DeleteGroups(names));
+                    }
+                }
+                let mut parts = Vec::new();
+                for act in &actions {
+                    match act {
+                        ServicesAction::Delete(_) => parts.push("1 service".to_string()),
+                        ServicesAction::DeleteServices(v) => parts.push(format!("{} services", v.len())),
+                        ServicesAction::DeleteGroups(v) => parts.push(format!("{} groups", v.len())),
+                        _ => {}
+                    }
+                }
+                self.confirm_delete = Some((parts.join(" and "), actions));
             }
         }
     }
@@ -916,6 +1077,22 @@ impl NightPortsApp {
                         }
                     }
                 }
+                ServicesAction::ToggleHud(id) => {
+                    if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
+                        svc.hud = !svc.hud;
+                        let _ = config::save_services(&self.services);
+                    }
+                }
+                ServicesAction::SetServicesHud { ids, hud } => {
+                    let id_set: std::collections::HashSet<&str> =
+                        ids.iter().map(|s| s.as_str()).collect();
+                    for svc in &mut self.services {
+                        if id_set.contains(svc.id.as_str()) {
+                            svc.hud = hud;
+                        }
+                    }
+                    let _ = config::save_services(&self.services);
+                }
                 ServicesAction::TogglePin(id) => {
                     if let Some(svc) = self.services.iter_mut().find(|s| s.id == id) {
                         svc.pinned = !svc.pinned;
@@ -971,7 +1148,22 @@ impl NightPortsApp {
                         Err(e) => self.toast(true, format!("Deleted in memory, failed to save: {e}")),
                     }
                 }
-                ServicesAction::Start(id) | ServicesAction::StartRun(id) => {
+                ServicesAction::Start(id) => {
+                    if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
+                        match self.service_mgr.start_or_reuse_run(&svc, &self.snapshot) {
+                            Ok(run_id) => {
+                                self.services_ui.active_run_id = Some(run_id);
+                                self.services_ui.selected_id = Some(svc.id);
+                                self.services_ui.ports_tab_active = false;
+                                self.services_ui.history_tab_active = false;
+                                self.services_ui.ram_tab_active = false;
+                                self.toast(false, format!("Started '{}'.", svc.name));
+                            }
+                            Err(e) => self.toast(true, e),
+                        }
+                    }
+                }
+                ServicesAction::StartRun(id) => {
                     if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
                         match self.service_mgr.start_new_run(&svc) {
                             Ok(run_id) => {
@@ -979,6 +1171,7 @@ impl NightPortsApp {
                                 self.services_ui.selected_id = Some(svc.id);
                                 self.services_ui.ports_tab_active = false;
                                 self.services_ui.history_tab_active = false;
+                                self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Started '{}' in new tab.", svc.name));
                             }
                             Err(e) => self.toast(true, e),
@@ -991,12 +1184,12 @@ impl NightPortsApp {
                 }
                 ServicesAction::Restart(id) => {
                     if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
-                        self.service_mgr.stop(&svc.id, &self.snapshot);
-                        match self.service_mgr.start_new_run(&svc) {
+                        match self.service_mgr.restart_latest_run(&svc, &self.snapshot) {
                             Ok(run_id) => {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.ports_tab_active = false;
                                 self.services_ui.history_tab_active = false;
+                                self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Restarted '{}'.", svc.name));
                             }
                             Err(e) => self.toast(true, e),
@@ -1016,6 +1209,7 @@ impl NightPortsApp {
                                 self.services_ui.active_run_id = Some(run_id);
                                 self.services_ui.ports_tab_active = false;
                                 self.services_ui.history_tab_active = false;
+                                self.services_ui.ram_tab_active = false;
                                 self.toast(false, format!("Restarted '{}'.", svc.name));
                             }
                             Err(e) => self.toast(true, e),
@@ -1023,6 +1217,13 @@ impl NightPortsApp {
                     }
                 }
                 ServicesAction::CloseRun(run_id) => {
+                    if let Some(sid) = self.service_mgr.run(run_id).map(|r| r.service_id.clone()) {
+                        let closed = &mut self.services_ui.closed_run_services;
+                        closed.push(sid);
+                        if closed.len() > 20 {
+                            closed.remove(0);
+                        }
+                    }
                     self.service_mgr.close_run(run_id, &self.snapshot);
                     if self.services_ui.active_run_id == Some(run_id) {
                         self.services_ui.active_run_id =
@@ -1429,6 +1630,7 @@ impl NightPortsApp {
                     self.active_view = ActiveView::Services;
                     self.services_ui.ports_tab_active = false;
                     self.services_ui.history_tab_active = false;
+                    self.services_ui.ram_tab_active = false;
                     self.services_ui.selected_id = Some(id);
                 }
                 None => self.quick_open = Some(qo),
@@ -1469,6 +1671,34 @@ impl NightPortsApp {
         }
 
         // Confirm Kill dialog
+        if let Some((summary, acts)) = self.confirm_delete.take() {
+            match dialogs::show_confirm_delete(ctx, &summary) {
+                Some(true) => self.dispatch_services(acts, ctx),
+                Some(false) => {}
+                None => self.confirm_delete = Some((summary, acts)),
+            }
+        }
+
+        if let Some(mut dlg) = self.process_explorer.take() {
+            let pe_actions = process_explorer::show(ctx, &self.snapshot, &mut dlg);
+            let mut close = false;
+            for act in pe_actions {
+                match act {
+                    ProcessExplorerAction::Close => close = true,
+                    ProcessExplorerAction::KillPid(pid) => {
+                        self.kill_pid_from_explorer(pid, false);
+                    }
+                    ProcessExplorerAction::KillTree(pid) => {
+                        self.kill_pid_from_explorer(pid, true);
+                    }
+                    ProcessExplorerAction::Refresh => self.trigger_scan(),
+                }
+            }
+            if !close {
+                self.process_explorer = Some(dlg);
+            }
+        }
+
         if let Some(mut dlg) = self.confirm_kill.take() {
             match dialogs::show_confirm_kill(ctx, &mut dlg) {
                 Some(ConfirmKillResult::Cancel) => {}
@@ -1697,6 +1927,7 @@ impl NightPortsApp {
                 self.active_view = ActiveView::Services;
                 self.services_ui.ports_tab_active = false;
                 self.services_ui.history_tab_active = false;
+                self.services_ui.ram_tab_active = false;
             }
             CommandAction::SwitchHistory => self.open_history_tab(),
             CommandAction::ToggleInspector => {

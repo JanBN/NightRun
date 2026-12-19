@@ -132,6 +132,60 @@ pub fn show_confirm_kill(
     result
 }
 
+/// Simple Delete confirmation. `Some(true)` = delete, `Some(false)` = cancel.
+pub fn show_confirm_delete(ctx: &egui::Context, summary: &str) -> Option<bool> {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        return Some(false);
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+        return Some(true);
+    }
+
+    let p = Palette::for_ctx(ctx);
+    let rect = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("delete-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_response(rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+        });
+
+    let mut result = None;
+    egui::Window::new("Delete")
+        .id(egui::Id::unique("confirm-delete-window"))
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .max_width(430.0)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.spacing_mut().item_spacing.y = Space::SM;
+            ui.label(
+                RichText::new(format!("Delete {summary}?"))
+                    .font(semibold(TextSize::MD))
+                    .color(p.text),
+            );
+            ui.label(
+                RichText::new("This cannot be undone.")
+                    .size(TextSize::SM)
+                    .color(p.text_dim),
+            );
+            ui.add_space(Space::XS);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::filled_button(ui, Some(Icon::Kill), "Delete", p.danger_fill).clicked() {
+                    result = Some(true);
+                }
+                if ui.button("Cancel").pointer().clicked() {
+                    result = Some(false);
+                }
+            });
+        });
+    result
+}
+
 pub struct ServiceDialog {
     pub is_new: bool,
     pub id: String,
@@ -141,6 +195,7 @@ pub struct ServiceDialog {
     pub expected_port_text: String,
     pub auto_restart: bool,
     pub pinned: bool,
+    pub hud: bool,
     pub group: String,
     pub notes: String,
     pub color: ServiceColor,
@@ -167,6 +222,7 @@ impl ServiceDialog {
             expected_port_text: String::new(),
             auto_restart: false,
             pinned: false,
+            hud: false,
             group: if group.trim().is_empty() {
                 "Local".to_string()
             } else {
@@ -193,6 +249,7 @@ impl ServiceDialog {
             expected_port_text: cfg.expected_port.map(|p| p.to_string()).unwrap_or_default(),
             auto_restart: cfg.auto_restart,
             pinned: cfg.pinned,
+            hud: cfg.hud,
             group: cfg.group.clone(),
             notes: cfg.notes.clone(),
             color: cfg.color,
@@ -217,6 +274,7 @@ impl ServiceDialog {
             expected_port_text: port.to_string(),
             auto_restart: false,
             pinned: false,
+            hud: false,
             group: "Local".to_string(),
             notes: String::new(),
             color: ServiceColor::Teal,
@@ -561,6 +619,7 @@ pub fn show_service_dialog(
                         ui.checkbox(&mut dlg.auto_restart, "Auto-restart on exit");
                         ui.add_space(8.0);
                         ui.checkbox(&mut dlg.pinned, "Pin to top");
+                        ui.checkbox(&mut dlg.hud, "Show in Mini-HUD");
                     });
                     ui.end_row();
                 });
@@ -604,6 +663,7 @@ pub fn show_service_dialog(
                                 icon: dlg.icon,
                                 runner: dlg.runner,
                                 pinned: dlg.pinned,
+                                hud: dlg.hud,
                                 notes: dlg.notes.trim().to_string(),
                             }));
                         }

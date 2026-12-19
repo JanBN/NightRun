@@ -168,7 +168,6 @@ pub const DARK: Palette = Palette {
 };
 
 /// Strong orange border color for active filter inputs.
-#[allow(dead_code)]
 pub const FILTER_ACTIVE: Color32 = Color32::from_rgb(249, 115, 22);
 
 #[derive(Clone)]
