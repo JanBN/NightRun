@@ -4,31 +4,67 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
-    Align2, Color32, FontId, Frame, Key, Margin, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
+    Color32, FontId, Frame, Key, Margin, Rect, RichText, ScrollArea, Sense, Stroke, pos2,
     vec2,
 };
 use nightrun_core::model::{PortSnapshot, ProcessInfo};
 use nightrun_core::tree;
+use serde::{Deserialize, Serialize};
 
 use crate::fonts::semibold;
 use crate::ram_view::format_ram;
 use crate::theme::{Palette, Radius, Space, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessSort {
     Name,
     Pid,
     Cpu,
     Ram,
     Threads,
+    Ports,
 }
 
 impl ProcessSort {
     fn default_asc(self) -> bool {
         match self {
-            Self::Name | Self::Pid => true,
+            Self::Name | Self::Pid | Self::Ports => true,
             Self::Cpu | Self::Ram | Self::Threads => false,
+        }
+    }
+}
+
+/// Widths of the resizable columns: process tree, PID, CPU, RAM, THR.
+/// The trailing PORTS / CMD column takes the remaining width.
+const DEFAULT_COL_WIDTHS: [f32; 5] = [380.0, 68.0, 68.0, 86.0, 56.0];
+const MIN_COL_WIDTH: f32 = 40.0;
+
+/// State of the Process Explorer remembered between runs (stored in settings.json).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessExplorerPrefs {
+    pub query: String,
+    pub ports_only: bool,
+    pub hide_system: bool,
+    pub sort_by: ProcessSort,
+    pub sort_asc: bool,
+    pub col_widths: [f32; 5],
+    pub window_pos: Option<[f32; 2]>,
+    pub window_size: Option<[f32; 2]>,
+}
+
+impl Default for ProcessExplorerPrefs {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            ports_only: false,
+            hide_system: false,
+            sort_by: ProcessSort::Ram,
+            sort_asc: false,
+            col_widths: DEFAULT_COL_WIDTHS,
+            window_pos: None,
+            window_size: None,
         }
     }
 }
@@ -50,36 +86,55 @@ pub struct ProcessExplorerDialog {
     pub sort_asc: bool,
     pub collapsed: HashSet<u32>,
     pub selected_pid: Option<u32>,
+    pub col_widths: [f32; 5],
+    pub window_pos: Option<[f32; 2]>,
+    pub window_size: Option<[f32; 2]>,
 }
 
 impl ProcessExplorerDialog {
-    pub fn open_all() -> Self {
+    fn from_prefs(prefs: &ProcessExplorerPrefs) -> Self {
+        let mut col_widths = prefs.col_widths;
+        for w in &mut col_widths {
+            *w = if w.is_finite() { w.max(MIN_COL_WIDTH) } else { MIN_COL_WIDTH };
+        }
         Self {
-            query: String::new(),
+            query: prefs.query.clone(),
             scope_label: None,
             scope_pids: HashSet::new(),
-            ports_only: false,
-            hide_system: false,
-            sort_by: ProcessSort::Ram,
-            sort_asc: false,
+            ports_only: prefs.ports_only,
+            hide_system: prefs.hide_system,
+            sort_by: prefs.sort_by,
+            sort_asc: prefs.sort_asc,
             collapsed: HashSet::new(),
             selected_pid: None,
+            col_widths,
+            window_pos: prefs.window_pos,
+            window_size: prefs.window_size,
         }
     }
 
-    pub fn open_scoped(label: String, pids: Vec<u32>) -> Self {
-        let selected_pid = pids.first().copied();
-        let scope_pids: HashSet<u32> = pids.into_iter().collect();
-        Self {
-            query: String::new(),
-            scope_label: Some(label),
-            scope_pids,
-            ports_only: false,
-            hide_system: false,
-            sort_by: ProcessSort::Ram,
-            sort_asc: false,
-            collapsed: HashSet::new(),
-            selected_pid,
+    pub fn open_all(prefs: &ProcessExplorerPrefs) -> Self {
+        Self::from_prefs(prefs)
+    }
+
+    pub fn open_scoped(prefs: &ProcessExplorerPrefs, label: String, pids: Vec<u32>) -> Self {
+        let mut dlg = Self::from_prefs(prefs);
+        dlg.selected_pid = pids.first().copied();
+        dlg.scope_label = Some(label);
+        dlg.scope_pids = pids.into_iter().collect();
+        dlg
+    }
+
+    pub fn prefs(&self) -> ProcessExplorerPrefs {
+        ProcessExplorerPrefs {
+            query: self.query.clone(),
+            ports_only: self.ports_only,
+            hide_system: self.hide_system,
+            sort_by: self.sort_by,
+            sort_asc: self.sort_asc,
+            col_widths: self.col_widths,
+            window_pos: self.window_pos,
+            window_size: self.window_size,
         }
     }
 }
@@ -97,6 +152,7 @@ struct TreeRow {
 fn sort_pids(
     pids: &mut [u32],
     processes: &HashMap<u32, ProcessInfo>,
+    pid_ports: &HashMap<u32, Vec<u16>>,
     sort_by: ProcessSort,
     sort_asc: bool,
 ) {
@@ -125,6 +181,15 @@ fn sort_pids(
                 na.cmp(&nb).then_with(|| a.cmp(b))
             }
             ProcessSort::Pid => a.cmp(b),
+            ProcessSort::Ports => {
+                // Processes with ports first (by lowest port), the rest by command line.
+                let key = |pid: &u32, p: Option<&ProcessInfo>| {
+                    let port = pid_ports.get(pid).and_then(|v| v.first().copied());
+                    let cmd = p.map(|p| p.cmdline.to_ascii_lowercase()).unwrap_or_default();
+                    (port.is_none(), port.unwrap_or(0), cmd)
+                };
+                key(a, pa).cmp(&key(b, pb)).then_with(|| a.cmp(b))
+            }
         };
         if sort_asc { ord } else { ord.reverse() }
     });
@@ -212,7 +277,7 @@ fn build_visible_tree(
             .filter(|k| visible.contains(k))
             .collect();
         if !vis_kids.is_empty() {
-            sort_pids(&mut vis_kids, processes, dlg.sort_by, dlg.sort_asc);
+            sort_pids(&mut vis_kids, processes, pid_ports, dlg.sort_by, dlg.sort_asc);
             children.insert(ppid, vis_kids);
         }
     }
@@ -226,7 +291,7 @@ fn build_visible_tree(
             ppid == 0 || ppid == pid || !visible.contains(&ppid)
         })
         .collect();
-    sort_pids(&mut roots, processes, dlg.sort_by, dlg.sort_asc);
+    sort_pids(&mut roots, processes, pid_ports, dlg.sort_by, dlg.sort_asc);
 
     // 5. DFS flatten.
     let mut rows = Vec::with_capacity(visible.len());
@@ -310,8 +375,23 @@ pub fn show(
     }
 
     let screen = ctx.content_rect();
-    let win_w = (screen.width() * 0.86).clamp(720.0, 1180.0);
-    let win_h = (screen.height() * 0.84).clamp(480.0, 820.0);
+    let (win_w, win_h) = match dlg.window_size {
+        Some([w, h]) if w.is_finite() && h.is_finite() => (
+            w.clamp(680.0, screen.width().max(680.0)),
+            h.clamp(420.0, screen.height().max(420.0)),
+        ),
+        _ => (
+            (screen.width() * 0.86).clamp(720.0, 1180.0),
+            (screen.height() * 0.84).clamp(480.0, 820.0),
+        ),
+    };
+    let default_pos = match dlg.window_pos {
+        Some([x, y]) if screen.contains(pos2(x + 40.0, y + 20.0)) => pos2(x, y),
+        _ => pos2(
+            screen.center().x - win_w / 2.0,
+            screen.center().y - win_h / 2.0,
+        ),
+    };
 
     let mut pid_ports: HashMap<u32, Vec<u16>> = HashMap::new();
     for e in &snapshot.entries {
@@ -330,19 +410,20 @@ pub fn show(
     };
 
     let mut open = true;
-    egui::Window::new(title)
+    let mut content_size = None;
+    let win_resp = egui::Window::new(title)
         .id(egui::Id::unique("process-explorer-window"))
         .open(&mut open)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .default_pos(default_pos)
         .default_size(vec2(win_w, win_h))
         .min_width(680.0)
         .min_height(420.0)
         .show(ctx, |ui| {
             let p = Palette::of(ui);
-            ui.set_min_size(vec2(win_w - 24.0, win_h - 48.0));
+            content_size = Some(ui.max_rect().size());
 
             // 1. Toolbar
             Frame::new()
@@ -476,16 +557,43 @@ pub fn show(
                         Stroke::new(1.0, p.border),
                     );
 
-                    let right_cols_w = 420.0_f32;
-                    let name_col_w = (hdr_rect.width() - right_cols_w).max(220.0);
-                    let pid_x = hdr_rect.left() + name_col_w;
-                    let cpu_x = pid_x + 68.0;
-                    let ram_x = cpu_x + 68.0;
-                    let thr_x = ram_x + 86.0;
-                    let port_x = thr_x + 56.0;
+                    let w = dlg.col_widths;
+                    let pid_x = hdr_rect.left() + w[0];
+                    let cpu_x = pid_x + w[1];
+                    let ram_x = cpu_x + w[2];
+                    let thr_x = ram_x + w[3];
+                    let port_x = thr_x + w[4];
+                    let col_xs = [
+                        hdr_rect.left(),
+                        pid_x,
+                        cpu_x,
+                        ram_x,
+                        thr_x,
+                        port_x,
+                        hdr_rect.right().max(port_x + 20.0),
+                    ];
+                    let cols: [(&str, ProcessSort); 6] = [
+                        ("PROCESS TREE", ProcessSort::Name),
+                        ("PID", ProcessSort::Pid),
+                        ("CPU", ProcessSort::Cpu),
+                        ("RAM", ProcessSort::Ram),
+                        ("THR", ProcessSort::Threads),
+                        ("PORTS / CMD", ProcessSort::Ports),
+                    ];
 
-                    let mut sort_hdr = |x: f32, w: f32, text: &str, col: ProcessSort| {
-                        let active = dlg.sort_by == col;
+                    for (i, (text, col)) in cols.iter().enumerate() {
+                        let (x0, x1) = (col_xs[i], col_xs[i + 1]);
+                        let text_x = if i == 0 { x0 + 10.0 } else { x0 };
+                        let click_rect = Rect::from_min_max(
+                            pos2(x0, hdr_rect.top()),
+                            pos2((x1 - 5.0).max(x0 + 8.0), hdr_rect.bottom()),
+                        );
+                        let resp = ui.interact(
+                            click_rect,
+                            ui.scope_id().with(("pe-hdr", *text)),
+                            Sense::click(),
+                        );
+                        let active = dlg.sort_by == *col;
                         let label = if active {
                             if dlg.sort_asc {
                                 format!("{text} ▲")
@@ -495,12 +603,6 @@ pub fn show(
                         } else {
                             text.to_string()
                         };
-                        let r = Rect::from_min_size(pos2(x - 4.0, hdr_rect.top()), vec2(w, hdr_h));
-                        let resp = ui.interact(
-                            r,
-                            ui.scope_id().with(("pe-hdr", text)),
-                            Sense::click(),
-                        );
                         let color = if active {
                             p.accent
                         } else if resp.hovered() {
@@ -509,8 +611,8 @@ pub fn show(
                             p.text_dim
                         };
                         let g = ui.painter().layout_no_wrap(label, semibold(TextSize::XS), color);
-                        ui.painter().galley(
-                            pos2(x, hdr_rect.center().y - g.size().y / 2.0),
+                        ui.painter().with_clip_rect(click_rect).galley(
+                            pos2(text_x, hdr_rect.center().y - g.size().y / 2.0),
                             g,
                             color,
                         );
@@ -519,29 +621,46 @@ pub fn show(
                             .pointer()
                             .clicked()
                         {
-                            if dlg.sort_by == col {
+                            if dlg.sort_by == *col {
                                 dlg.sort_asc = !dlg.sort_asc;
                             } else {
-                                dlg.sort_by = col;
+                                dlg.sort_by = *col;
                                 dlg.sort_asc = col.default_asc();
                             }
                         }
-                    };
-                    sort_hdr(hdr_rect.left() + 10.0, name_col_w - 14.0, "PROCESS TREE", ProcessSort::Name);
-                    sort_hdr(pid_x, 64.0, "PID", ProcessSort::Pid);
-                    sort_hdr(cpu_x, 64.0, "CPU", ProcessSort::Cpu);
-                    sort_hdr(ram_x, 82.0, "RAM", ProcessSort::Ram);
-                    sort_hdr(thr_x, 52.0, "THR", ProcessSort::Threads);
-                    let port_g = ui.painter().layout_no_wrap(
-                        "PORTS / CMD".to_string(),
-                        semibold(TextSize::XS),
-                        p.text_dim,
-                    );
-                    ui.painter().galley(
-                        pos2(port_x, hdr_rect.center().y - port_g.size().y / 2.0),
-                        port_g,
-                        p.text_dim,
-                    );
+                    }
+
+                    // Column resize grips on the right edge of every column but the last.
+                    for i in 0..5 {
+                        let grip = Rect::from_center_size(
+                            pos2(col_xs[i + 1], hdr_rect.center().y),
+                            vec2(8.0, hdr_h),
+                        );
+                        let gresp = ui
+                            .interact(
+                                grip,
+                                ui.scope_id().with(("pe-resize", i)),
+                                Sense::click_and_drag(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                            .on_hover_text("Drag to resize, double-click to reset");
+                        if gresp.dragged() {
+                            dlg.col_widths[i] =
+                                (dlg.col_widths[i] + gresp.drag_delta().x).max(MIN_COL_WIDTH);
+                        }
+                        if gresp.double_clicked() {
+                            dlg.col_widths[i] = DEFAULT_COL_WIDTHS[i];
+                        }
+                        let active = gresp.hovered() || gresp.dragged();
+                        let c = grip.center();
+                        ui.painter().line_segment(
+                            [pos2(c.x, c.y - 7.0), pos2(c.x, c.y + 7.0)],
+                            Stroke::new(
+                                if active { 2.0 } else { 1.0 },
+                                if active { p.accent } else { p.border },
+                            ),
+                        );
+                    }
 
                     ScrollArea::vertical()
                         .id_salt("proc-explorer-tree-scroll")
@@ -695,7 +814,12 @@ pub fn show(
                                     FontId::monospace(TextSize::XS),
                                     p.text_dim,
                                 );
-                                ui.painter().galley(
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        pos2(pid_x, row_rect.top()),
+                                        pos2(pid_x + w[1] - 4.0, row_rect.bottom()),
+                                    ))
+                                    .galley(
                                     pos2(pid_x, cy - pid_g.size().y / 2.0),
                                     pid_g,
                                     p.text_dim,
@@ -714,7 +838,12 @@ pub fn show(
                                     FontId::monospace(TextSize::XS),
                                     cpu_color,
                                 );
-                                ui.painter().galley(
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        pos2(cpu_x, row_rect.top()),
+                                        pos2(cpu_x + w[2] - 4.0, row_rect.bottom()),
+                                    ))
+                                    .galley(
                                     pos2(cpu_x, cy - cpu_g.size().y / 2.0),
                                     cpu_g,
                                     cpu_color,
@@ -733,7 +862,12 @@ pub fn show(
                                     FontId::monospace(TextSize::XS),
                                     ram_color,
                                 );
-                                ui.painter().galley(
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        pos2(ram_x, row_rect.top()),
+                                        pos2(ram_x + w[3] - 4.0, row_rect.bottom()),
+                                    ))
+                                    .galley(
                                     pos2(ram_x, cy - ram_g.size().y / 2.0),
                                     ram_g,
                                     ram_color,
@@ -745,7 +879,12 @@ pub fn show(
                                     FontId::monospace(TextSize::XS),
                                     p.text_dim,
                                 );
-                                ui.painter().galley(
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        pos2(thr_x, row_rect.top()),
+                                        pos2(thr_x + w[4] - 4.0, row_rect.bottom()),
+                                    ))
+                                    .galley(
                                     pos2(thr_x, cy - thr_g.size().y / 2.0),
                                     thr_g,
                                     p.text_dim,
@@ -1010,6 +1149,14 @@ pub fn show(
                 }
             }
         });
+
+    if let Some(r) = win_resp {
+        let min = r.response.rect.min;
+        dlg.window_pos = Some([min.x.round(), min.y.round()]);
+    }
+    if let Some(sz) = content_size {
+        dlg.window_size = Some([sz.x.round(), sz.y.round()]);
+    }
 
     if !open {
         actions.push(ProcessExplorerAction::Close);

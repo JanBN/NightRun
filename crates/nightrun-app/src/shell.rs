@@ -76,8 +76,12 @@ impl NightRunApp {
             match act {
                 RamAction::OpenProcessExplorer { label, pids } => {
                     self.process_explorer = Some(match label {
-                        Some(lbl) => ProcessExplorerDialog::open_scoped(lbl, pids),
-                        None => ProcessExplorerDialog::open_all(),
+                        Some(lbl) => ProcessExplorerDialog::open_scoped(
+                            &self.settings.process_explorer,
+                            lbl,
+                            pids,
+                        ),
+                        None => ProcessExplorerDialog::open_all(&self.settings.process_explorer),
                     });
                 }
                 RamAction::KillPid(pid) => {
@@ -411,7 +415,8 @@ impl NightRunApp {
                 )
                 .clicked()
                 {
-                    self.process_explorer = Some(ProcessExplorerDialog::open_all());
+                    self.process_explorer =
+                        Some(ProcessExplorerDialog::open_all(&self.settings.process_explorer));
                 }
             });
         });
@@ -1625,6 +1630,12 @@ impl NightRunApp {
 
         if let Some(mut dlg) = self.process_explorer.take() {
             let pe_actions = process_explorer::show(ctx, &self.snapshot, &mut dlg);
+            // Remember filter, sort, column widths and window geometry (not mid-drag).
+            let prefs = dlg.prefs();
+            if prefs != self.settings.process_explorer && !ctx.input(|i| i.pointer.any_down()) {
+                self.settings.process_explorer = prefs;
+                self.settings.save();
+            }
             let mut close = false;
             for act in pe_actions {
                 match act {

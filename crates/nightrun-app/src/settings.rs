@@ -1,5 +1,6 @@
 //! Persistent user settings (`%APPDATA%\NightRun\settings.json`) and Settings modal.
 use crate::fonts::semibold;
+use crate::process_explorer::ProcessExplorerPrefs;
 use crate::theme::{Palette, Radius, Space, TextSize, ThemeMode, apply_density, apply_palettes};
 use crate::vscode_theme::{load_theme_by_id, themes_dir};
 use crate::widgets::{self, Pointer as _};
@@ -33,6 +34,7 @@ pub struct AppSettings {
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
     pub window_maximized: bool,
+    pub process_explorer: ProcessExplorerPrefs,
 }
 
 impl Default for AppSettings {
@@ -61,6 +63,7 @@ impl Default for AppSettings {
             window_size: None,
             window_pos: None,
             window_maximized: false,
+            process_explorer: ProcessExplorerPrefs::default(),
         }
     }
 }
