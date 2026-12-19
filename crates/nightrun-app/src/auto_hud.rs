@@ -35,6 +35,7 @@ pub struct AutoHudShared {
     pub(crate) scan_tx: Option<Sender<crate::ScanCmd>>,
     pub pending_actions: Vec<MiniHudAction>,
     pub running_count: usize,
+    pub run_count: usize,
 }
 
 pub struct AutoHudWatcher {
@@ -124,6 +125,21 @@ fn watcher_loop(
                 }
                 ctx.send_viewport_cmd_to(hud_id, egui::ViewportCommand::Visible(false));
                 ctx.request_repaint_of(hud_id);
+            }
+            continue;
+        }
+
+        let has_runs = shared.lock().map(|s| s.run_count > 0).unwrap_or(false);
+        if !has_runs {
+            unfocused_since = None;
+            if last_visible {
+                last_visible = false;
+                if let Ok(mut s) = shared.lock() {
+                    s.visible = false;
+                }
+                ctx.send_viewport_cmd_to(hud_id, egui::ViewportCommand::Visible(false));
+                ctx.request_repaint_of(hud_id);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             continue;
         }

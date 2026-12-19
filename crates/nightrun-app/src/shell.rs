@@ -2134,7 +2134,16 @@ impl NightRunApp {
             s.snapshot = self.snapshot.clone();
             s.services = self.services.clone();
             s.pinned_ports = self.filter.pinned_ports.clone();
-            s.running_count = self.service_mgr.lock().map(|m| m.running_count()).unwrap_or(0);
+            let (running_count, run_count) = self
+                .service_mgr
+                .lock()
+                .map(|m| (m.running_count(), m.runs.len()))
+                .unwrap_or((0, 0));
+            s.running_count = running_count;
+            s.run_count = run_count;
+            if run_count == 0 {
+                s.visible = false;
+            }
             std::mem::swap(&mut pending, &mut s.pending_actions);
             s.visible
         } else {
@@ -2165,6 +2174,7 @@ impl NightRunApp {
             let mut local_actions = Vec::new();
             let mut is_visible = false;
             let mut running_count = 0;
+            let mut run_count = 0;
             let mut acted = false;
 
             if let Ok(mut s) = shared.lock() {
@@ -2175,6 +2185,12 @@ impl NightRunApp {
                 }
                 is_visible = s.visible;
                 if !is_visible {
+                    return;
+                }
+
+                if s.run_count == 0 {
+                    s.visible = false;
+                    hud_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     return;
                 }
 
@@ -2273,6 +2289,7 @@ impl NightRunApp {
                         hud_ctx.request_repaint();
                     }
                     running_count = mgr.running_count();
+                    run_count = mgr.runs.len();
                 }
 
                 if let (Some(dur), Some(tx)) = (burst_dur, scan_tx.as_ref()) {
@@ -2280,6 +2297,14 @@ impl NightRunApp {
                 }
 
                 s.running_count = running_count;
+                s.run_count = run_count;
+
+                if run_count == 0 {
+                    s.visible = false;
+                    is_visible = false;
+                    hud_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    acted = true;
+                }
 
                 let mut should_restore_root = false;
                 for act in local_actions {

@@ -15,7 +15,9 @@ use egui::{
     StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 use nightrun_core::model::{DevServiceConfig, DevServiceState, PortSnapshot};
-use nightrun_core::services::{ServiceManager, ServiceRun, find_live_port, find_owned_live_port};
+use nightrun_core::services::{
+    ServiceManager, ServiceRun, find_live_port, find_owned_live_ports,
+};
 
 use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, TextSize};
@@ -27,10 +29,9 @@ const COLLAPSE_GRACE: Duration = Duration::from_millis(450);
 
 const MAX_VISIBLE_ROWS: usize = 6;
 const HEADER_H: f32 = 36.0;
-const ROW_H: f32 = 44.0;
+const ROW_H: f32 = 48.0;
 const ROW_GAP: f32 = 4.0;
 const EMPTY_H: f32 = 96.0;
-const PORTS_STRIP_H: f32 = 30.0;
 const ICON_BTN: f32 = 22.0;
 
 #[derive(Default)]
@@ -82,6 +83,7 @@ struct RowInfo {
     owned_port: Option<u16>,
     port_live: bool,
     live_port: Option<u16>,
+    live_ports: Vec<(u16, String)>,
     mem_mb: Option<f32>,
     uptime: Option<String>,
     exit_code: Option<i32>,
@@ -95,10 +97,21 @@ fn row_info(
     let st = run.runtime.state;
     let svc_opt = services.iter().find(|s| s.id == run.service_id);
     let expected_port = svc_opt.and_then(|s| s.expected_port);
-    let owned_entry = find_owned_live_port(Some(&run.runtime), snapshot);
+    let owned_entries = find_owned_live_ports(Some(&run.runtime), snapshot);
+    let owned_entry = owned_entries.first().copied();
     let live_entry = svc_opt
         .and_then(|s| find_live_port(s, Some(&run.runtime), snapshot))
         .or(owned_entry);
+    let mut live_ports: Vec<(u16, String)> = owned_entries
+        .iter()
+        .map(|e| (e.local_port, e.browser_url()))
+        .collect();
+    if let Some(entry) = live_entry
+        && !live_ports.iter().any(|(p, _)| *p == entry.local_port)
+    {
+        live_ports.push((entry.local_port, entry.browser_url()));
+        live_ports.sort_by_key(|(p, _)| *p);
+    }
     RowInfo {
         run_id: run.run_id,
         service_id: run.service_id.clone(),
@@ -108,6 +121,7 @@ fn row_info(
         owned_port: owned_entry.map(|e| e.local_port),
         port_live: live_entry.is_some(),
         live_port: live_entry.map(|e| e.local_port),
+        live_ports,
         mem_mb: live_entry.map(|e| e.memory_mb).filter(|m| *m > 0.0),
         uptime: if st == DevServiceState::Running {
             run.runtime.uptime_display()
@@ -280,10 +294,7 @@ fn paint_trunc(
     painter.galley(pos, galley, color);
 }
 
-pub fn expanded_size(
-    visible: usize,
-    has_pinned_ports: bool,
-) -> [f32; 2] {
+pub fn expanded_size(visible: usize) -> [f32; 2] {
     // Frame margin (8 + 8) + stroke (1 + 1) + header + separator spacing.
     let base = 18.0 + HEADER_H + 10.0;
     let body = if visible == 0 {
@@ -291,12 +302,7 @@ pub fn expanded_size(
     } else {
         visible.clamp(1, MAX_VISIBLE_ROWS) as f32 * (ROW_H + ROW_GAP)
     };
-    let ports = if has_pinned_ports {
-        PORTS_STRIP_H
-    } else {
-        0.0
-    };
-    [MINI_HUD_EXPANDED_WIDTH, base + body + ports + 4.0]
+    [MINI_HUD_EXPANDED_WIDTH, base + body + 4.0]
 }
 
 const MAX_COLLAPSED_CIRCLES: usize = 6;
@@ -343,7 +349,7 @@ pub fn show(
     snapshot: &PortSnapshot,
     services: &[DevServiceConfig],
     service_mgr: &ServiceManager,
-    pinned_ports: &HashSet<u16>,
+    _pinned_ports: &HashSet<u16>,
     actions: &mut Vec<MiniHudAction>,
 ) {
     let p = Palette::of(ui);
@@ -376,10 +382,8 @@ pub fn show(
             ui,
             state,
             overall,
-            snapshot,
             &rows,
             service_mgr,
-            pinned_ports,
             &p,
             &ctx,
             actions,
@@ -388,10 +392,7 @@ pub fn show(
 
     // Apply viewport resize only when target size actually changed.
     let target = if state.expanded {
-        expanded_size(
-            rows.len(),
-            !pinned_ports.is_empty(),
-        )
+        expanded_size(rows.len())
     } else {
         collapsed_size(active_rows.len())
     };
@@ -570,10 +571,8 @@ fn show_expanded(
     ui: &mut Ui,
     state: &mut MiniHudState,
     overall: OverallStatus,
-    snapshot: &PortSnapshot,
     rows: &[RowInfo],
     service_mgr: &ServiceManager,
-    pinned_ports: &HashSet<u16>,
     p: &Palette,
     ctx: &egui::Context,
     actions: &mut Vec<MiniHudAction>,
@@ -764,71 +763,6 @@ fn show_expanded(
                 }
             }
 
-            // Pinned ports quick strip at bottom.
-            if !pinned_ports.is_empty() {
-                ui.add_space(2.0);
-                let mut ports: Vec<u16> = pinned_ports.iter().copied().collect();
-                ports.sort_unstable();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    for port in ports.into_iter().take(6) {
-                        let live_entry = snapshot
-                            .entries
-                            .iter()
-                            .find(|e| e.local_port == port && e.state.is_listening());
-                        let live = live_entry.is_some();
-                        let url = live_entry
-                            .map(|e| e.browser_url())
-                            .unwrap_or_else(|| {
-                                let scheme = if matches!(port, 443 | 8443 | 9443) {
-                                    "https"
-                                } else {
-                                    "http"
-                                };
-                                format!("{scheme}://localhost:{port}")
-                            });
-                        let (bg, fg) = if live {
-                            (p.added.gamma_multiply(0.18), p.added)
-                        } else {
-                            (Color32::TRANSPARENT, p.text_dim.gamma_multiply(0.75))
-                        };
-                        let margin = Margin::symmetric(5, 1);
-                        let mut frame = Frame::new()
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(Radius::SM)
-                            .inner_margin(margin)
-                            .begin(ui);
-                        frame.content_ui.label(
-                            RichText::new(format!(":{port}"))
-                                .font(FontId::monospace(TextSize::XS))
-                                .color(fg),
-                        );
-                        let resp = ui
-                            .interact(
-                                frame.content_ui.min_rect() + margin,
-                                ui.scope_id().with(("hud-pinned-port", port)),
-                                Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Open {url} in browser"));
-                        if resp.hovered() {
-                            frame.frame.stroke =
-                                Stroke::new(1.0, if live { p.added } else { p.accent });
-                            frame.frame.fill = if live {
-                                p.added.gamma_multiply(0.30)
-                            } else {
-                                p.accent.gamma_multiply(0.12)
-                            };
-                        }
-                        frame.end(ui);
-                        if resp.clicked() {
-                            actions.push(MiniHudAction::OpenBrowser(url));
-                        }
-                    }
-                });
-            }
-
             // Right-click anywhere in expanded view also offers Full UI.
             ui.response().context_menu(|ui| {
                 if ui.button("Open Full NightRun").clicked() {
@@ -997,62 +931,148 @@ fn service_row(
     );
 
     let port = info.live_port.or(info.expected_port);
-    let (detail, detail_color) = match st {
-        DevServiceState::Running => {
-            let mut parts: Vec<String> = Vec::new();
-            let waiting_port = info.expected_port.is_some() && !info.port_live;
-            if let Some(port) = port {
-                parts.push(if info.port_live {
-                    format!(":{port}")
-                } else {
-                    format!(":{port} (waiting)")
-                });
+    let show_chips = matches!(st, DevServiceState::Running | DevServiceState::Starting)
+        && !info.live_ports.is_empty();
+
+    if show_chips {
+        let chip_font = FontId::monospace(TextSize::XS - 1.0);
+        let chip_h = 16.0;
+        let chip_pad_x = 5.0;
+        let chip_gap = 4.0;
+        let max_x = rect.right() - btns_w - 4.0;
+        let chip_y = rect.top() + 25.0;
+        let mut cx = text_x;
+
+        for (p_num, url) in &info.live_ports {
+            let label = format!(":{p_num}");
+            let text_galley = ui
+                .painter()
+                .layout_no_wrap(label.clone(), chip_font.clone(), p.added);
+            let chip_w = text_galley.size().x + chip_pad_x * 2.0;
+            if cx + chip_w > max_x && cx > text_x {
+                break;
             }
+            let chip_rect = Rect::from_min_size(pos2(cx, chip_y), vec2(chip_w, chip_h));
+            let resp = ui
+                .interact(
+                    chip_rect,
+                    ui.scope_id().with(("hud-row-port", info.run_id, *p_num)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("Open {url} in browser"));
+            let (bg, border) = if resp.hovered() {
+                (p.added.gamma_multiply(0.30), p.added)
+            } else {
+                (p.added.gamma_multiply(0.18), p.added.gamma_multiply(0.35))
+            };
+            let painter = ui.painter();
+            painter.rect(
+                chip_rect,
+                Radius::SM,
+                bg,
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(
+                    chip_rect.left() + chip_pad_x,
+                    chip_rect.center().y - text_galley.size().y * 0.5,
+                ),
+                text_galley,
+                p.added,
+            );
+            if resp.clicked() {
+                actions.push(MiniHudAction::OpenBrowser(url.clone()));
+            }
+            cx += chip_w + chip_gap;
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if st == DevServiceState::Starting {
+            parts.push("Starting…".to_string());
+        } else {
             if let Some(u) = &info.uptime {
                 parts.push(u.clone());
             }
             if let Some(m) = info.mem_mb {
                 parts.push(fmt_mem(m));
             }
-            if parts.is_empty() {
-                ("Running".to_string(), p.text_dim)
-            } else if waiting_port {
-                (parts.join(" · "), p.modified)
-            } else {
-                (parts.join(" · "), p.text_dim)
-            }
         }
-        DevServiceState::Starting => (
-            match port {
-                Some(port) => format!("Starting… · :{port}"),
-                None => "Starting…".to_string(),
-            },
-            p.modified,
-        ),
-        DevServiceState::Restarting => ("Restarting…".to_string(), p.modified),
-        DevServiceState::Crashed => (
-            match info.exit_code {
-                Some(c) => format!("Exited · code {c}"),
-                None => "Exited".to_string(),
-            },
-            p.deleted,
-        ),
-        DevServiceState::Stopped => (
-            match port {
-                Some(port) => format!("Stopped · :{port}"),
-                None => "Stopped".to_string(),
-            },
-            p.text_dim.gamma_multiply(0.75),
-        ),
-    };
-    paint_trunc(
-        painter,
-        pos2(text_x, rect.top() + 25.0),
-        &detail,
-        FontId::monospace(TextSize::XS),
-        detail_color,
-        text_w,
-    );
+        if !parts.is_empty() && cx + 16.0 < max_x {
+            let meta = format!("· {}", parts.join(" · "));
+            let meta_color = if st == DevServiceState::Starting {
+                p.modified
+            } else {
+                p.text_dim
+            };
+            paint_trunc(
+                ui.painter(),
+                pos2(cx + 2.0, chip_y + 1.5),
+                &meta,
+                FontId::monospace(TextSize::XS),
+                meta_color,
+                max_x - (cx + 2.0),
+            );
+        }
+    } else {
+        let (detail, detail_color) = match st {
+            DevServiceState::Running => {
+                let mut parts: Vec<String> = Vec::new();
+                let waiting_port = info.expected_port.is_some() && !info.port_live;
+                if let Some(port) = port {
+                    parts.push(if info.port_live {
+                        format!(":{port}")
+                    } else {
+                        format!(":{port} (waiting)")
+                    });
+                }
+                if let Some(u) = &info.uptime {
+                    parts.push(u.clone());
+                }
+                if let Some(m) = info.mem_mb {
+                    parts.push(fmt_mem(m));
+                }
+                if parts.is_empty() {
+                    ("Running".to_string(), p.text_dim)
+                } else if waiting_port {
+                    (parts.join(" · "), p.modified)
+                } else {
+                    (parts.join(" · "), p.text_dim)
+                }
+            }
+            DevServiceState::Starting => (
+                match port {
+                    Some(port) => format!("Starting… · :{port}"),
+                    None => "Starting…".to_string(),
+                },
+                p.modified,
+            ),
+            DevServiceState::Restarting => ("Restarting…".to_string(), p.modified),
+            DevServiceState::Crashed => (
+                match info.exit_code {
+                    Some(c) => format!("Exited · code {c}"),
+                    None => "Exited".to_string(),
+                },
+                p.deleted,
+            ),
+            DevServiceState::Stopped => (
+                match port {
+                    Some(port) => format!("Stopped · :{port}"),
+                    None => "Stopped".to_string(),
+                },
+                p.text_dim.gamma_multiply(0.75),
+            ),
+        };
+        paint_trunc(
+            painter,
+            pos2(text_x, rect.top() + 26.0),
+            &detail,
+            FontId::monospace(TextSize::XS),
+            detail_color,
+            text_w,
+        );
+    }
 }
 
 /// Rounded pill button with an icon + label (used for "Full" and "Done").

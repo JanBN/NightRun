@@ -855,24 +855,30 @@ impl ServiceManager {
     }
 }
 
+/// Collects all PIDs belonging to `runtime`'s spawned process tree.
+fn collect_owned_pids(runtime: &ServiceRuntime, snapshot: &PortSnapshot) -> HashSet<u32> {
+    let mut owned: HashSet<u32> = runtime.descendant_pids.iter().copied().collect();
+    if let Some(pid) = runtime.pid {
+        owned.insert(pid);
+        for (desc_pid, _) in tree::descendants_with_depth(pid, &snapshot.processes) {
+            owned.insert(desc_pid);
+        }
+    }
+    for dpid in &runtime.descendant_pids {
+        for (desc_pid, _) in tree::descendants_with_depth(*dpid, &snapshot.processes) {
+            owned.insert(desc_pid);
+        }
+    }
+    owned
+}
+
 /// Finds a listening `PortEntry` owned strictly by `runtime`'s spawned PID or any of its descendants.
 pub fn find_owned_live_port<'a>(
     runtime: Option<&ServiceRuntime>,
     snapshot: &'a PortSnapshot,
 ) -> Option<&'a PortEntry> {
     let rt = runtime?;
-    let mut owned: HashSet<u32> = rt.descendant_pids.iter().copied().collect();
-    if let Some(pid) = rt.pid {
-        owned.insert(pid);
-        for (desc_pid, _) in tree::descendants_with_depth(pid, &snapshot.processes) {
-            owned.insert(desc_pid);
-        }
-    }
-    for dpid in &rt.descendant_pids {
-        for (desc_pid, _) in tree::descendants_with_depth(*dpid, &snapshot.processes) {
-            owned.insert(desc_pid);
-        }
-    }
+    let owned = collect_owned_pids(rt, snapshot);
     if owned.is_empty() {
         return None;
     }
@@ -880,6 +886,29 @@ pub fn find_owned_live_port<'a>(
         .entries
         .iter()
         .find(|e| e.state.is_listening() && owned.contains(&e.pid))
+}
+
+/// Finds all distinct listening `PortEntry` items owned strictly by `runtime`'s spawned PID
+/// or any of its descendants, sorted by ascending port number.
+pub fn find_owned_live_ports<'a>(
+    runtime: Option<&ServiceRuntime>,
+    snapshot: &'a PortSnapshot,
+) -> Vec<&'a PortEntry> {
+    let Some(rt) = runtime else {
+        return Vec::new();
+    };
+    let owned = collect_owned_pids(rt, snapshot);
+    if owned.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out: Vec<&'a PortEntry> = snapshot
+        .entries
+        .iter()
+        .filter(|e| e.state.is_listening() && owned.contains(&e.pid) && seen.insert(e.local_port))
+        .collect();
+    out.sort_by_key(|e| e.local_port);
+    out
 }
 
 /// Automatically links a configured Dev Service to its live listening `PortEntry`, if any.
