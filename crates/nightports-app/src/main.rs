@@ -1,0 +1,334 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod command_palette;
+mod dialogs;
+mod fonts;
+mod history_view;
+mod inspector;
+mod markdown;
+mod open_vsx;
+mod ports_view;
+mod quick_open;
+mod services_view;
+mod settings;
+mod shell;
+mod theme;
+mod theme_picker;
+mod theme_store;
+mod vscode_theme;
+mod widgets;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use nightports_core::config;
+use nightports_core::filter;
+use nightports_core::model::{
+    DevServiceConfig, FilterState, PortChangeEvent, PortKey, PortSnapshot, ProcessSample,
+    RefreshInterval,
+};
+use nightports_core::scanner::PortScanner;
+use nightports_core::services::ServiceManager;
+
+use crate::command_palette::CommandPalette;
+use crate::dialogs::{ConfirmKillDialog, ServiceDialog};
+use crate::quick_open::QuickOpen;
+use crate::services_view::ServicesUiState;
+use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
+use crate::theme_picker::ThemePicker;
+use crate::theme_store::ThemeBrowserState;
+
+const SAMPLE_HISTORY_LIMIT: usize = 60;
+const PORT_HISTORY_LIMIT: usize = 500;
+const NEW_PORT_HIGHLIGHT_MS: i64 = 5000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveView {
+    Ports,
+    Services,
+    History,
+}
+
+enum ScanCmd {
+    ScanNow,
+    SetInterval(RefreshInterval),
+    Shutdown,
+}
+
+pub struct NightPortsApp {
+    pub ctx: egui::Context,
+    pub settings: AppSettings,
+    pub settings_modal: SettingsModal,
+    pub theme_browser: ThemeBrowserState,
+    pub theme_picker: Option<ThemePicker>,
+    pub command_palette: Option<CommandPalette>,
+    pub quick_open: Option<QuickOpen>,
+    pub confirm_kill: Option<ConfirmKillDialog>,
+    pub service_dialog: Option<ServiceDialog>,
+    pub chord_k_until: Option<Instant>,
+    pub active_view: ActiveView,
+    pub snapshot: PortSnapshot,
+    pub filter: FilterState,
+    pub focus_search: bool,
+    pub selected_key: Option<PortKey>,
+    pub proc_history: HashMap<u32, VecDeque<ProcessSample>>,
+    pub port_history: Vec<PortChangeEvent>,
+    pub history_filter: String,
+    pub history_dev_only: bool,
+    pub services: Vec<DevServiceConfig>,
+    pub service_mgr: ServiceManager,
+    pub services_ui: ServicesUiState,
+    pub toasts: Vec<(Instant, bool, String)>,
+    pub brand_icon: Option<egui::TextureHandle>,
+    pub last_geom_save: Instant,
+    scan_tx: Sender<ScanCmd>,
+    scan_rx: Receiver<PortSnapshot>,
+}
+
+impl NightPortsApp {
+    pub fn new(ctx: &egui::Context) -> Self {
+        fonts::install(ctx);
+        theme::setup(ctx);
+        let settings = AppSettings::load();
+        apply_current_theme(ctx, &settings);
+
+        let mut filter = FilterState::default();
+        filter.dev_only = settings.default_dev_only;
+        filter.listening_only = settings.default_listening_only;
+        filter.pinned_ports = settings.pinned_ports.clone();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let initial_interval = settings.refresh_interval;
+        let bg_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let mut scanner = PortScanner::new();
+            let mut interval = initial_interval;
+            // Perform initial scan immediately.
+            let _ = snap_tx.send(scanner.scan());
+            bg_ctx.request_repaint();
+
+            loop {
+                let wait = interval
+                    .millis()
+                    .map(Duration::from_millis)
+                    .unwrap_or(Duration::from_secs(3600));
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(ScanCmd::ScanNow) => {
+                        let _ = snap_tx.send(scanner.scan());
+                        bg_ctx.request_repaint();
+                    }
+                    Ok(ScanCmd::SetInterval(next)) => {
+                        interval = next;
+                    }
+                    Ok(ScanCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if interval != RefreshInterval::Paused {
+                            let _ = snap_tx.send(scanner.scan());
+                            bg_ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        });
+
+        let services = config::load_services();
+
+        Self {
+            ctx: ctx.clone(),
+            settings,
+            settings_modal: SettingsModal::default(),
+            theme_browser: ThemeBrowserState::new(),
+            theme_picker: None,
+            command_palette: None,
+            quick_open: None,
+            confirm_kill: None,
+            service_dialog: None,
+            chord_k_until: None,
+            active_view: ActiveView::Ports,
+            snapshot: PortSnapshot::default(),
+            filter,
+            focus_search: false,
+            selected_key: None,
+            proc_history: HashMap::new(),
+            port_history: Vec::new(),
+            history_filter: String::new(),
+            history_dev_only: false,
+            services,
+            service_mgr: ServiceManager::new(),
+            services_ui: ServicesUiState::default(),
+            toasts: Vec::new(),
+            brand_icon: load_brand_texture(ctx),
+            last_geom_save: Instant::now(),
+            scan_tx: cmd_tx,
+            scan_rx: snap_rx,
+        }
+    }
+
+    pub fn poll_background(&mut self, _ctx: &egui::Context) {
+        while let Ok(mut next) = self.scan_rx.try_recv() {
+            let now_ms = chrono::Local::now().timestamp_millis();
+            let prev = if self.snapshot.scanned_at.is_some() {
+                Some(&self.snapshot)
+            } else {
+                None
+            };
+            let events = filter::diff_snapshots(prev, &mut next, now_ms, NEW_PORT_HIGHLIGHT_MS);
+            if !events.is_empty() {
+                self.port_history.extend(events);
+                let extra = self.port_history.len().saturating_sub(PORT_HISTORY_LIMIT);
+                if extra > 0 {
+                    self.port_history.drain(..extra);
+                }
+            }
+
+            // Record CPU / RAM sparkline history for every process owning a socket or currently selected.
+            let mut tracked = std::collections::HashSet::new();
+            for e in &next.entries {
+                tracked.insert(e.pid);
+            }
+            if let Some(sel) = &self.selected_key {
+                tracked.insert(sel.pid);
+            }
+            self.proc_history.retain(|pid, _| next.processes.contains_key(pid));
+            for pid in tracked {
+                if let Some(info) = next.processes.get(&pid) {
+                    let buf = self.proc_history.entry(pid).or_default();
+                    if buf.len() >= SAMPLE_HISTORY_LIMIT {
+                        buf.pop_front();
+                    }
+                    buf.push_back(ProcessSample {
+                        cpu_percent: info.cpu_percent,
+                        memory_mb: info.memory_mb,
+                    });
+                }
+            }
+
+            self.snapshot = next;
+        }
+
+        self.service_mgr.poll(&self.services);
+    }
+
+    pub fn trigger_scan(&self) {
+        let _ = self.scan_tx.send(ScanCmd::ScanNow);
+    }
+
+    pub fn set_refresh_interval(&mut self, interval: RefreshInterval) {
+        self.settings.refresh_interval = interval;
+        self.settings.save();
+        let _ = self.scan_tx.send(ScanCmd::SetInterval(interval));
+        if interval != RefreshInterval::Paused {
+            self.trigger_scan();
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        let next = if self.settings.refresh_interval == RefreshInterval::Paused {
+            RefreshInterval::Normal2s
+        } else {
+            RefreshInterval::Paused
+        };
+        self.set_refresh_interval(next);
+    }
+
+    pub fn apply_theme(&self, ctx: &egui::Context) {
+        apply_current_theme(ctx, &self.settings);
+    }
+
+    pub fn open_theme_store(&mut self, ctx: &egui::Context) {
+        if self.theme_browser.open {
+            self.close_themes_browser(ctx);
+        } else {
+            self.theme_browser.open = true;
+        }
+    }
+
+    pub fn close_themes_browser(&mut self, ctx: &egui::Context) {
+        self.theme_browser.open = false;
+        if self.theme_browser.live_preview && self.theme_browser.live_preview_dirty {
+            self.theme_browser.live_preview_dirty = false;
+            self.apply_theme(ctx);
+        }
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.settings_modal.open
+            || self.command_palette.is_some()
+            || self.quick_open.is_some()
+            || self.theme_picker.is_some()
+            || self.confirm_kill.is_some()
+            || self.service_dialog.is_some()
+    }
+
+    pub fn toast(&mut self, is_err: bool, msg: impl Into<String>) {
+        self.toasts.push((Instant::now(), is_err, msg.into()));
+        if self.toasts.len() > 5 {
+            self.toasts.remove(0);
+        }
+    }
+}
+
+impl eframe::App for NightPortsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+impl Drop for NightPortsApp {
+    fn drop(&mut self) {
+        let _ = self.scan_tx.send(ScanCmd::Shutdown);
+        self.service_mgr.stop_all(&self.snapshot);
+    }
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn load_brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = load_app_icon()?;
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    Some(ctx.load_texture("nightports_brand_icon", color_img, egui::TextureOptions::LINEAR))
+}
+
+fn main() -> eframe::Result<()> {
+    let settings = AppSettings::load();
+    let initial_size = settings.window_size.unwrap_or([1380.0, 860.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([initial_size[0].max(640.0), initial_size[1].max(420.0)])
+        .with_min_inner_size([860.0, 520.0])
+        .with_title("NightPorts");
+    if let Some(pos) = settings.window_pos {
+        viewport = viewport.with_position([pos[0], pos[1]]);
+    }
+    if settings.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "NightPorts",
+        options,
+        Box::new(|cc| Ok(Box::new(NightPortsApp::new(&cc.egui_ctx)))),
+    )
+}
