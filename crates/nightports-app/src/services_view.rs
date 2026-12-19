@@ -252,13 +252,13 @@ impl ServicesUiState {
         let mut out: Vec<String> = Vec::new();
         for g in &self.view.group_order {
             let t = g.trim();
-            if !t.is_empty() && set.insert(t.to_string()) {
+            if !t.is_empty() && !is_scoped_group_meta_key(t) && set.insert(t.to_string()) {
                 out.push(t.to_string());
             }
         }
         for k in self.view.group_meta.keys() {
             let t = k.trim();
-            if !t.is_empty() && set.insert(t.to_string()) {
+            if !t.is_empty() && !is_scoped_group_meta_key(t) && set.insert(t.to_string()) {
                 out.push(t.to_string());
             }
         }
@@ -284,6 +284,19 @@ impl ServicesUiState {
             .group_meta
             .get(name)
             .is_some_and(|m| m.pinned)
+    }
+
+    pub fn is_dim_group_pinned(&self, dim: ServiceGroupBy, name: &str) -> bool {
+        let key = group_pin_key(dim, name);
+        if self.group_pinned(&key) {
+            return true;
+        }
+        if dim == ServiceGroupBy::Directory && self.view.dir_case_insensitive {
+            return self.view.group_meta.iter().any(|(k, m)| {
+                m.pinned && k.starts_with("dir::") && k.eq_ignore_ascii_case(&key)
+            });
+        }
+        false
     }
 
     fn has_active_filters(&self) -> bool {
@@ -1331,6 +1344,23 @@ fn group_key_for(
     }
 }
 
+pub(crate) fn is_scoped_group_meta_key(key: &str) -> bool {
+    key.starts_with("dir::")
+        || key.starts_with("runner::")
+        || key.starts_with("status::")
+        || key.starts_with("color::")
+        || key.starts_with("none::")
+}
+
+pub(crate) fn strip_group_pin_prefix(key: &str) -> &str {
+    for prefix in ["dir::", "runner::", "status::", "color::", "none::"] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    key
+}
+
 fn group_pin_key(dim: ServiceGroupBy, name: &str) -> String {
     match dim {
         ServiceGroupBy::Group => name.to_string(),
@@ -1347,7 +1377,7 @@ fn group_order_rank(
     state: &ServicesUiState,
     group_by: ServiceGroupBy,
 ) -> (bool, usize, String) {
-    let pinned = state.group_pinned(&group_pin_key(group_by, name));
+    let pinned = state.is_dim_group_pinned(group_by, name);
     let idx = if group_by == ServiceGroupBy::Group {
         state
             .view
@@ -2052,7 +2082,7 @@ pub fn show(
                                     svc.pinned
                                         || levels.iter().any(|&dim| {
                                             let key = group_key_for(svc, manager, dim, &state.view);
-                                            state.group_pinned(&group_pin_key(dim, &key))
+                                            state.is_dim_group_pinned(dim, &key)
                                         })
                                 };
                                 let (pinned_svcs, unpinned_svcs): (
@@ -2661,7 +2691,7 @@ fn render_group_level<'a>(
         Vec<(String, Vec<&'a DevServiceConfig>)>,
     ) = buckets
         .into_iter()
-        .partition(|(gname, _)| state.group_pinned(&group_pin_key(dim, gname)));
+        .partition(|(gname, _)| state.is_dim_group_pinned(dim, gname));
 
     let has_pinned = !pinned_buckets.is_empty();
     let has_unpinned = !unpinned_buckets.is_empty();
@@ -2894,7 +2924,7 @@ fn render_group_row(
 
     // Name (+ pin indicator for pinned groups)
     let pin_key = group_pin_key(group_by, name);
-    let is_pinned = state.group_pinned(&pin_key);
+    let is_pinned = state.is_dim_group_pinned(group_by, name);
     let name_x = x + 34.0;
     let right_reserve = if hovered {
         if group_ids.is_empty() { 32.0 } else { 108.0 }
@@ -6914,5 +6944,58 @@ fn render_organizer_modal(
     }
     if changed {
         actions.push(ServicesAction::ViewConfigChanged);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nightports_core::model::ServiceGroupMeta;
+
+    #[test]
+    fn existing_groups_ignores_scoped_group_meta_keys() {
+        let mut state = ServicesUiState::default();
+        for key in [
+            "BCD_v8",
+            "dir::BCD_v8\\Docker",
+            "runner::Node / Scripts",
+            "status::Running",
+            "color::Amber",
+            "none::",
+        ] {
+            state.view.group_meta.insert(
+                key.to_string(),
+                ServiceGroupMeta {
+                    name: key.to_string(),
+                    pinned: true,
+                    ..Default::default()
+                },
+            );
+        }
+        state.view.group_order = vec!["BCD_v8".into(), "dir::BCD_v8\\Docker".into()];
+
+        let groups = state.existing_groups(&[]);
+        assert_eq!(groups, vec!["BCD_v8".to_string()]);
+    }
+
+    #[test]
+    fn dir_pin_matches_case_insensitively_when_enabled() {
+        let mut state = ServicesUiState::default();
+        state.view.dir_case_insensitive = true;
+        state.view.group_meta.insert(
+            "dir::BCD_v8\\Docker".to_string(),
+            ServiceGroupMeta {
+                name: "dir::BCD_v8\\Docker".to_string(),
+                pinned: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(state.is_dim_group_pinned(ServiceGroupBy::Directory, "BCD_v8\\Docker"));
+        assert!(state.is_dim_group_pinned(ServiceGroupBy::Directory, "bcd_v8\\docker"));
+
+        state.view.dir_case_insensitive = false;
+        assert!(state.is_dim_group_pinned(ServiceGroupBy::Directory, "BCD_v8\\Docker"));
+        assert!(!state.is_dim_group_pinned(ServiceGroupBy::Directory, "bcd_v8\\docker"));
     }
 }

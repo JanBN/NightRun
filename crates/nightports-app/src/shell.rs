@@ -1330,24 +1330,42 @@ impl NightPortsApp {
                     self.group_dialog = Some(GroupDialog::rename(&name, color, pinned));
                 }
                 ServicesAction::ToggleGroupPin(name) => {
+                    let actual_key = if name.starts_with("dir::")
+                        && self.services_ui.view.dir_case_insensitive
+                        && !self.services_ui.view.group_meta.contains_key(&name)
+                    {
+                        self.services_ui
+                            .view
+                            .group_meta
+                            .keys()
+                            .find(|k| k.starts_with("dir::") && k.eq_ignore_ascii_case(&name))
+                            .cloned()
+                            .unwrap_or_else(|| name.clone())
+                    } else {
+                        name.clone()
+                    };
                     let meta = self
                         .services_ui
                         .view
                         .group_meta
-                        .entry(name.clone())
+                        .entry(actual_key.clone())
                         .or_insert_with(|| ServiceGroupMeta {
-                            name: name.clone(),
+                            name: actual_key.clone(),
                             ..Default::default()
                         });
                     meta.pinned = !meta.pinned;
                     let now_pinned = meta.pinned;
+                    if !now_pinned && services_view::is_scoped_group_meta_key(&actual_key) {
+                        self.services_ui.view.group_meta.remove(&actual_key);
+                    }
                     let _ = config::save_services_view(&self.services_ui.view);
+                    let display_name = services_view::strip_group_pin_prefix(&actual_key);
                     self.toast(
                         false,
                         if now_pinned {
-                            format!("Pinned group '{name}' to top.")
+                            format!("Pinned '{display_name}' to top.")
                         } else {
-                            format!("Unpinned group '{name}'.")
+                            format!("Unpinned '{display_name}'.")
                         },
                     );
                 }
