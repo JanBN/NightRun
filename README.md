@@ -79,7 +79,7 @@ cargo run --release -p nightrun-app
 
 ### Versioning
 
-The version lives in one place, `version` in the root `Cargo.toml`. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+The version lives in one place, `version` in the root `Cargo.toml`.
 
 | Command | Version change |
 | --- | --- |
@@ -88,7 +88,7 @@ The version lives in one place, `version` in the root `Cargo.toml`. Changes are 
 | `build.bat major` | major: 0.1.5 → 1.0.0 |
 | `build.bat nobump` | none |
 
-A failed build leaves the version unchanged. To release, update the changelog, commit, and tag the commit `vX.Y.Z`.
+A failed build leaves the version unchanged. To release, commit and tag the commit `vX.Y.Z`.
 
 ### Tests
 
