@@ -24,6 +24,8 @@ pub enum ServicesAction {
     AddNew,
     AddNewInGroup(String),
     ImportFolder,
+    /// Rescan the folders of a group's services for new scripts/commands.
+    RescanGroup { group: String, ids: Vec<String> },
     Edit(String),
     Duplicate(String),
     Delete(String),
@@ -179,6 +181,8 @@ pub struct ServicesUiState {
     /// Services of recently closed run tabs (for Ctrl+Shift+T).
     pub closed_run_services: Vec<String>,
     last_tab_focus: Option<(Option<u64>, bool, bool, usize)>,
+    /// Short-lived cache for `Path::exists()` checks when highlighting log paths.
+    path_exists_cache: HashMap<String, (std::time::Instant, bool)>,
 }
 
 impl Default for ServicesUiState {
@@ -220,6 +224,7 @@ impl Default for ServicesUiState {
             last_content_rect: None,
             closed_run_services: Vec::new(),
             last_tab_focus: None,
+            path_exists_cache: HashMap::new(),
         }
     }
 }
@@ -840,6 +845,198 @@ fn find_urls(text: &str) -> Vec<(usize, usize)> {
         search_from = (start + raw_len).max(start + 1);
     }
     out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LogLinkTarget {
+    Url(String),
+    Path(String),
+}
+
+fn is_windows_abs_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn is_unc_path(s: &str) -> bool {
+    s.starts_with(r"\\") && s.len() > 3 && s[2..].contains('\\')
+}
+
+/// Strip trailing `:line` or `:line:col` suffixes (e.g. `foo.rs:335:4` -> `foo.rs`).
+fn strip_line_col_suffix(s: &str) -> &str {
+    // Strip at most two trailing `:digits` segments, being careful not to strip `C:`
+    let mut cur = s;
+    for _ in 0..2 {
+        if let Some((head, tail)) = cur.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+            && !head.is_empty()
+            && !(head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic())
+        {
+            cur = head;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Clean up `.` / `..` segments and normalize slashes without adding Windows `\\?\` prefix.
+fn normalize_path_for_explorer(path: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    let s = out.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
+}
+
+fn cached_path_exists(
+    path: &str,
+    cache: &mut HashMap<String, (std::time::Instant, bool)>,
+) -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    const MAX_ENTRIES: usize = 4096;
+    let now = std::time::Instant::now();
+    if let Some(&(ts, exists)) = cache.get(path)
+        && now.duration_since(ts) < TTL
+    {
+        return exists;
+    }
+    if cache.len() >= MAX_ENTRIES {
+        cache.clear();
+    }
+    let exists = std::path::Path::new(path).exists();
+    cache.insert(path.to_string(), (now, exists));
+    exists
+}
+
+fn is_path_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '<' | '>' | '`' | '|' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | ';' | ','
+        )
+}
+
+fn resolve_path_candidate<F>(candidate: &str, working_dir: &str, mut exists_fn: F) -> Option<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let cleaned = strip_line_col_suffix(candidate);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if is_windows_abs_path(cleaned) || is_unc_path(cleaned) {
+        let normalized = normalize_path_for_explorer(std::path::Path::new(cleaned));
+        if exists_fn(&normalized) {
+            return Some(normalized);
+        }
+        return None;
+    }
+
+    // Relative path: require at least one separator, non-empty working_dir, and not a URL/comment.
+    let wd = working_dir.trim();
+    if wd.is_empty()
+        || !cleaned.contains(['\\', '/'])
+        || cleaned.contains("://")
+        || cleaned.starts_with("//")
+    {
+        return None;
+    }
+    // Reject bare separators or dot-only tokens like `/` or `./`
+    if cleaned
+        .bytes()
+        .all(|b| matches!(b, b'\\' | b'/' | b'.'))
+    {
+        return None;
+    }
+    let rel_norm = if cfg!(windows) {
+        cleaned.replace('/', "\\")
+    } else {
+        cleaned.to_string()
+    };
+    let joined = std::path::Path::new(wd).join(rel_norm);
+    let normalized = normalize_path_for_explorer(&joined);
+    if exists_fn(&normalized) {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// Find sorted, non-overlapping `(start_byte, end_byte, LogLinkTarget)` spans in `text`.
+/// URLs take precedence over file/folder paths.
+fn find_log_links_with<F>(
+    text: &str,
+    working_dir: &str,
+    mut exists_fn: F,
+) -> Vec<(usize, usize, LogLinkTarget)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let urls = find_urls(text);
+    let mut links: Vec<(usize, usize, LogLinkTarget)> = urls
+        .iter()
+        .map(|&(s, e)| (s, e, LogLinkTarget::Url(text[s..e].to_string())))
+        .collect();
+
+    let overlaps_url = |s: usize, e: usize| urls.iter().any(|&(us, ue)| s < ue && e > us);
+
+    // Scan whitespace/delimiter-separated tokens for absolute or relative paths.
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        if is_path_delim(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+        let tok_start = i;
+        while i < bytes.len() {
+            let c = text[i..].chars().next().unwrap_or(' ');
+            if is_path_delim(c) {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let mut tok_end = i;
+        while tok_end > tok_start {
+            let tail = text[..tok_end].chars().next_back().unwrap_or(' ');
+            if matches!(tail, '.' | ',' | ';' | ':' | '!' | '?') {
+                tok_end -= tail.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if tok_end <= tok_start + 1 || overlaps_url(tok_start, tok_end) {
+            continue;
+        }
+        let tok = &text[tok_start..tok_end];
+        if let Some(resolved) = resolve_path_candidate(tok, working_dir, &mut exists_fn) {
+            links.push((tok_start, tok_end, LogLinkTarget::Path(resolved)));
+        }
+    }
+
+    links.sort_by_key(|(s, e, _)| (*s, *e));
+    links
 }
 
 /// Extract port number from a `http(s)://host:PORT...` URL if present.
@@ -3671,8 +3868,15 @@ fn render_group_row(
     let pin_key = group_pin_key(group_by, name);
     let is_pinned = state.is_dim_group_pinned(group_by, name);
     let name_x = x + 34.0;
+    let can_rescan = is_custom_group && name != "Ungrouped" && !group_ids.is_empty();
     let right_reserve = if hovered {
-        if group_ids.is_empty() { 32.0 } else { 108.0 }
+        if group_ids.is_empty() {
+            32.0
+        } else if can_rescan {
+            130.0
+        } else {
+            108.0
+        }
     } else {
         54.0
     };
@@ -3761,6 +3965,36 @@ fn render_group_row(
                 actions.push(ServicesAction::StartIds(group_ids.to_vec()));
             } else if stop_resp.on_hover_text("Stop all in group").clicked() {
                 actions.push(ServicesAction::StopIds(group_ids.to_vec()));
+            }
+
+            if can_rescan {
+                let rescan_r =
+                    Rect::from_center_size(pos2(rect.right() - 82.0, rect.center().y), vec2(20.0, 20.0));
+                let rescan_resp = ui.interact(
+                    rescan_r,
+                    ui.scope_id().with(("grp-rescan", path_key)),
+                    Sense::click(),
+                );
+                if rescan_resp.hovered() {
+                    ui.painter().rect_filled(rescan_r, 3.0, p.accent.gamma_multiply(0.2));
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let alpha = if rescan_resp.hovered() { 1.0 } else { 0.6 };
+                widgets::paint_icon(
+                    ui.painter(),
+                    rescan_r.shrink(4.0),
+                    Icon::Refresh,
+                    p.accent.gamma_multiply(alpha),
+                );
+                if rescan_resp
+                    .on_hover_text("Rescan folder for new scripts & commands")
+                    .clicked()
+                {
+                    actions.push(ServicesAction::RescanGroup {
+                        group: name.to_string(),
+                        ids: group_ids.to_vec(),
+                    });
+                }
             }
         }
     } else {
@@ -3903,6 +4137,15 @@ fn render_group_row(
                 if name != "Ungrouped" && ui.button("＋  New Subgroup…").clicked() {
                     actions.push(ServicesAction::NewSubgroup(name.to_string()));
                     ui.close();
+                }
+                if can_rescan {
+                    if ui.button("⟳  Rescan for New Scripts…").clicked() {
+                        actions.push(ServicesAction::RescanGroup {
+                            group: name.to_string(),
+                            ids: group_ids.to_vec(),
+                        });
+                        ui.close();
+                    }
                 }
                 if !group_ids.is_empty() {
                     ui.separator();
@@ -6547,11 +6790,14 @@ fn render_run_console_workbench(
                     ui.label(RichText::new(msg).size(TextSize::SM).color(p.text_dim));
                 });
             } else {
-                // Build combined text + per-line kind + URL char spans for colored clickable layouter
+                // Build combined text + per-line kind + URL/path char spans for colored clickable layouter
                 let mut combined = String::with_capacity(filtered_logs.len() * 64);
                 let mut line_kinds: Vec<u8> = Vec::with_capacity(filtered_logs.len());
-                let mut url_spans: Vec<(usize, usize, String)> = Vec::new();
+                let mut link_spans: Vec<(usize, usize, LogLinkTarget)> = Vec::new();
+                let mut line_link_ranges: Vec<Vec<(usize, usize)>> =
+                    Vec::with_capacity(filtered_logs.len());
                 let mut char_cursor: usize = 0;
+                let wd = run.working_dir.as_str();
                 for (i, line) in filtered_logs.iter().enumerate() {
                     if i > 0 {
                         combined.push('\n');
@@ -6561,11 +6807,18 @@ fn render_run_console_workbench(
                     let prefix_chars = prefix.chars().count();
                     combined.push_str(&prefix);
                     combined.push_str(&line.text);
-                    for (s_b, e_b) in find_urls(&line.text) {
-                        let start_c = char_cursor + prefix_chars + line.text[..s_b].chars().count();
+                    let line_links = find_log_links_with(&line.text, wd, |cand| {
+                        cached_path_exists(cand, &mut state.path_exists_cache)
+                    });
+                    let mut ranges = Vec::with_capacity(line_links.len());
+                    for (s_b, e_b, target) in line_links {
+                        let start_c =
+                            char_cursor + prefix_chars + line.text[..s_b].chars().count();
                         let len_c = line.text[s_b..e_b].chars().count();
-                        url_spans.push((start_c, start_c + len_c, line.text[s_b..e_b].to_string()));
+                        link_spans.push((start_c, start_c + len_c, target));
+                        ranges.push((s_b, e_b));
                     }
+                    line_link_ranges.push(ranges);
                     char_cursor += prefix_chars + line.text.chars().count();
                     let kind = if services::is_error_line(line.stream, &line.text) {
                         1 // error
@@ -6616,8 +6869,8 @@ fn render_run_console_workbench(
                             line_str
                         };
 
-                        let urls = find_urls(body);
-                        if urls.is_empty() {
+                        let ranges = line_link_ranges.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+                        if ranges.is_empty() {
                             job.append(
                                 body,
                                 0.0,
@@ -6629,7 +6882,10 @@ fn render_run_console_workbench(
                             );
                         } else {
                             let mut pos = 0;
-                            for (us, ue) in urls {
+                            for &(us, ue) in ranges {
+                                if ue > body.len() || us < pos || us >= ue {
+                                    continue;
+                                }
                                 if us > pos {
                                     job.append(
                                         &body[pos..us],
@@ -6735,21 +6991,27 @@ fn render_run_console_workbench(
                             }
                         }
 
-                        // Hover pointer cursor + tooltip when hovering any URL in the log
-                        let hovered_url = ui
+                        // Hover pointer cursor + tooltip when hovering any URL or file path in the log
+                        let hovered_link = ui
                             .input(|i| i.pointer.hover_pos())
                             .filter(|pos| output.response.rect.contains(*pos))
                             .and_then(|pos| {
                                 let local = pos - output.galley_pos;
                                 let c = output.galley.cursor_from_pos(local);
                                 let ci: usize = c.index.into();
-                                url_spans
+                                link_spans
                                     .iter()
                                     .find(|(sc, ec, _)| ci >= *sc && ci < *ec)
-                                    .map(|(_, _, u)| u.clone())
+                                    .map(|(_, _, t)| t.clone())
                             });
-                        if let Some(ref u) = hovered_url {
+                        if let Some(ref target) = hovered_link {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            let tip = match target {
+                                LogLinkTarget::Url(u) => format!("Click to open {u}"),
+                                LogLinkTarget::Path(path) => {
+                                    format!("Click to reveal in File Explorer:\n{path}")
+                                }
+                            };
                             egui::Tooltip::always_open(
                                 ui.ctx().clone(),
                                 output.response.layer_id,
@@ -6757,25 +7019,32 @@ fn render_run_console_workbench(
                                 egui::PopupAnchor::Pointer,
                             )
                             .show(|ui| {
-                                ui.label(format!("Click to open {u}"));
+                                ui.label(tip);
                             });
                         }
 
-                        // Clicking a URL (without dragging to select text) opens it in the browser!
+                        // Clicking a URL opens it in the browser; clicking a path reveals it in File Explorer.
                         let has_selection = output.cursor_range.is_some_and(|r| !r.is_empty());
                         if !has_selection
                             && output.response.clicked()
-                            && let Some(u) = hovered_url.or_else(|| {
+                            && let Some(target) = hovered_link.or_else(|| {
                                 output.cursor_range.and_then(|r| {
                                     let ci: usize = r.primary.index.into();
-                                    url_spans
+                                    link_spans
                                         .iter()
                                         .find(|(sc, ec, _)| ci >= *sc && ci < *ec)
-                                        .map(|(_, _, u)| u.clone())
+                                        .map(|(_, _, t)| t.clone())
                                 })
                             })
                         {
-                            actions.push(ServicesAction::OpenBrowser(u));
+                            match target {
+                                LogLinkTarget::Url(u) => {
+                                    actions.push(ServicesAction::OpenBrowser(u));
+                                }
+                                LogLinkTarget::Path(path) => {
+                                    actions.push(ServicesAction::OpenFolder(path));
+                                }
+                            }
                         }
 
                         // LogCat Copy-on-select: copy selected slice to clipboard on mouse release!
@@ -7757,5 +8026,68 @@ mod tests {
         state.clear_filters();
         assert!(!state.is_group_open("GroupA", false));
         assert!(state.is_group_open("GroupB", false));
+    }
+
+    #[test]
+    fn strip_line_col_handles_windows_paths() {
+        assert_eq!(
+            strip_line_col_suffix(r"crates\nightandroid-app\src\sidebar.rs:335:4"),
+            r"crates\nightandroid-app\src\sidebar.rs"
+        );
+        assert_eq!(strip_line_col_suffix(r"C:\foo\bar.rs:42"), r"C:\foo\bar.rs");
+        assert_eq!(strip_line_col_suffix(r"C:\foo\bar.exe"), r"C:\foo\bar.exe");
+    }
+
+    #[test]
+    fn find_log_links_detects_abs_rel_and_urls() {
+        let wd = r"C:\temp\projects\AI\NightAndroid";
+        let existing = [
+            r"C:\temp\projects\AI\NightAndroid\dist\NightAndroid.exe",
+            r"C:\temp\projects\AI\NightAndroid\crates\nightandroid-app\src\sidebar.rs",
+            r"C:\temp\projects\AI\NightAndroid\src\main.rs",
+        ];
+        let exists = |p: &str| existing.iter().any(|e| e.eq_ignore_ascii_case(p));
+
+        let abs_line = r"DONE: C:\temp\projects\AI\NightAndroid\dist\NightAndroid.exe";
+        let links = find_log_links_with(abs_line, wd, exists);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            &abs_line[links[0].0..links[0].1],
+            r"C:\temp\projects\AI\NightAndroid\dist\NightAndroid.exe"
+        );
+        assert_eq!(
+            links[0].2,
+            LogLinkTarget::Path(r"C:\temp\projects\AI\NightAndroid\dist\NightAndroid.exe".into())
+        );
+
+        let rel_line = r" --> crates\nightandroid-app\src\sidebar.rs:335:4";
+        let links = find_log_links_with(rel_line, wd, exists);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            &rel_line[links[0].0..links[0].1],
+            r"crates\nightandroid-app\src\sidebar.rs:335:4"
+        );
+        assert_eq!(
+            links[0].2,
+            LogLinkTarget::Path(
+                r"C:\temp\projects\AI\NightAndroid\crates\nightandroid-app\src\sidebar.rs".into()
+            )
+        );
+
+        let mixed = r"open https://example.com/a/b and ./src/main.rs:10";
+        let links = find_log_links_with(mixed, wd, exists);
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0].2,
+            LogLinkTarget::Url("https://example.com/a/b".into())
+        );
+        assert_eq!(
+            links[1].2,
+            LogLinkTarget::Path(r"C:\temp\projects\AI\NightAndroid\src\main.rs".into())
+        );
+
+        // Non-existent paths should not become links
+        let missing = r"see C:\does\not\exist.exe and foo/bar.rs";
+        assert!(find_log_links_with(missing, wd, exists).is_empty());
     }
 }

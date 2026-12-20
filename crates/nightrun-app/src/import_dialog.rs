@@ -41,6 +41,8 @@ pub struct ImportDialog {
     pub hide_duplicates: bool,
     pub apply_group_meta: bool,
     pub editing_item: Option<usize>,
+    /// Set when rescanning an existing group: new items are added into it.
+    pub rescan_group: Option<(String, ServiceColor)>,
 }
 
 impl ImportDialog {
@@ -94,7 +96,26 @@ impl ImportDialog {
             hide_duplicates: false,
             apply_group_meta: true,
             editing_item: None,
+            rescan_group: None,
         }
+    }
+
+    /// Rescan an existing group's folders; only new items are shown and go into `group`.
+    pub fn start_rescan(
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        existing_services: &[DevServiceConfig],
+        existing_groups: &[String],
+        group: String,
+        color: ServiceColor,
+    ) -> Self {
+        let mut dlg = Self::start_scan(ctx, paths, existing_services, existing_groups);
+        dlg.strategy = GroupStrategy::Single;
+        dlg.single_group_name = group.clone();
+        dlg.hide_duplicates = true;
+        dlg.apply_group_meta = false;
+        dlg.rescan_group = Some((group, color));
+        dlg
     }
 
     pub fn poll_scan(&mut self) {
@@ -102,10 +123,16 @@ impl ImportDialog {
             && let Ok(mut report) = rx.try_recv()
         {
             report.mark_duplicates(&self.existing_services);
-            if !report.primary_root_name.trim().is_empty() {
-                self.single_group_name = report.primary_root_name.clone();
+            if let Some((group, color)) = self.rescan_group.clone() {
+                report.apply_strategy(GroupStrategy::Single, &group);
+                self.sync_group_colors(&report);
+                self.group_colors.insert(group, color);
+            } else {
+                if !report.primary_root_name.trim().is_empty() {
+                    self.single_group_name = report.primary_root_name.clone();
+                }
+                self.sync_group_colors(&report);
             }
-            self.sync_group_colors(&report);
             self.report = Some(report);
             self.scan_rx = None;
         }
@@ -129,6 +156,9 @@ impl ImportDialog {
                 next_colors
                     .entry(item.group.clone())
                     .or_insert(item.suggested_color);
+            }
+            if let Some((group, color)) = &self.rescan_group {
+                next_colors.insert(group.clone(), *color);
             }
             self.group_colors = next_colors;
             self.collapsed_groups.clear();
@@ -291,7 +321,10 @@ pub fn show_import_dialog(
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(
-                                RichText::new("Import Services from Folder")
+                                RichText::new(match &dlg.rescan_group {
+                                    Some((g, _)) => format!("New scripts for “{g}”"),
+                                    None => "Import Services from Folder".to_string(),
+                                })
                                     .font(semibold(TextSize::LG))
                                     .color(p.text),
                             );
@@ -449,7 +482,7 @@ pub fn show_import_dialog(
                             if dlg.strategy == GroupStrategy::Single {
                                 let te = ui.add(
                                     egui::TextEdit::singleline(&mut dlg.single_group_name)
-                                        .desired_width(130.0)
+                                        .desired_width(190.0)
                                         .hint_text("Group name"),
                                 );
                                 if te.changed() {
@@ -553,7 +586,19 @@ pub fn show_import_dialog(
                     )
                 };
 
+                let (total_items, dup_items) = {
+                    let r = dlg.report.as_ref().unwrap();
+                    (r.items.len(), r.items.iter().filter(|i| i.is_duplicate).count())
+                };
+                let only_dups_hidden = dlg.hide_duplicates
+                    && dup_items > 0
+                    && dlg.search.trim().is_empty()
+                    && dlg.runner_filter.is_none();
+                let rescan_name = dlg.rescan_group.as_ref().map(|(g, _)| g.clone());
+
                 ui.allocate_ui(vec2(win_w, list_h), |ui| {
+                    // Reserve the full list height so the footer stays pinned to the bottom.
+                    ui.set_min_size(vec2(win_w, list_h));
                     if is_empty_report {
                         ui.vertical_centered(|ui| {
                             ui.add_space(list_h * 0.30);
@@ -577,12 +622,54 @@ pub fn show_import_dialog(
                         });
                     } else if grouped_indices.is_empty() {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(list_h * 0.34);
+                            ui.add_space(list_h * 0.26);
+                            let (ir, _) =
+                                ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                            let (icon, tint) = if only_dups_hidden {
+                                (Icon::Check, p.accent)
+                            } else {
+                                (Icon::Search, p.text_dim)
+                            };
+                            widgets::paint_icon(ui.painter(), ir, icon, tint);
+                            ui.add_space(Space::SM);
+                            let (title, sub) = if only_dups_hidden {
+                                match &rescan_name {
+                                    Some(g) => (
+                                        "No new scripts found".to_string(),
+                                        format!(
+                                            "Everything in “{g}” is already imported ({dup_items} existing)."
+                                        ),
+                                    ),
+                                    None => (
+                                        "Everything is already imported".to_string(),
+                                        format!(
+                                            "All {total_items} discovered item(s) already exist in your services."
+                                        ),
+                                    ),
+                                }
+                            } else {
+                                (
+                                    "No items match your filter".to_string(),
+                                    "Try a different search term or clear the filters.".to_string(),
+                                )
+                            };
                             ui.label(
-                                RichText::new("No items match your current filter.")
-                                    .size(TextSize::SM)
-                                    .color(p.text_dim),
+                                RichText::new(title)
+                                    .font(semibold(TextSize::MD))
+                                    .color(p.text),
                             );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(sub).size(TextSize::SM).color(p.text_dim));
+                            ui.add_space(Space::MD);
+                            if only_dups_hidden {
+                                if ui.button("Show existing").pointer().clicked() {
+                                    dlg.hide_duplicates = false;
+                                }
+                            } else if ui.button("Clear filters").pointer().clicked() {
+                                dlg.search.clear();
+                                dlg.runner_filter = None;
+                                dlg.hide_duplicates = false;
+                            }
                         });
                     } else {
                         ScrollArea::vertical()

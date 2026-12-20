@@ -934,6 +934,9 @@ impl NightRunApp {
                 ServicesAction::ImportFolder => {
                     self.open_import_folder_picker(ctx);
                 }
+                ServicesAction::RescanGroup { group, ids } => {
+                    self.open_group_rescan(ctx, group, &ids);
+                }
                 ServicesAction::Edit(id) => {
                     if let Some(svc) = self.services.iter().find(|s| s.id == id) {
                         self.service_dialog = Some(ServiceDialog::from_config(svc));
@@ -2117,6 +2120,41 @@ impl NightRunApp {
         }
     }
 
+    /// Rescan the folders used by a group's services and offer any new scripts/commands.
+    fn open_group_rescan(&mut self, ctx: &egui::Context, group: String, ids: &[String]) {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        for svc in self.services.iter().filter(|s| ids.contains(&s.id)) {
+            let wd = svc.working_dir.trim();
+            if wd.is_empty() {
+                continue;
+            }
+            let path = std::path::PathBuf::from(wd);
+            if path.is_dir() && !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        // Drop folders nested inside another scanned folder (the scan is recursive).
+        let roots: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o)))
+            .cloned()
+            .collect();
+        if roots.is_empty() {
+            self.toast(true, format!("Group '{group}' has no existing working folders to scan."));
+            return;
+        }
+        let existing_groups = self.services_ui.existing_groups(&self.services);
+        let color = self.services_ui.group_color(&group);
+        self.import_dialog = Some(ImportDialog::start_rescan(
+            ctx,
+            roots,
+            &self.services,
+            &existing_groups,
+            group,
+            color,
+        ));
+    }
+
     fn open_import_folder_picker(&mut self, ctx: &egui::Context) {
         if let Some(folder) = rfd::FileDialog::new()
             .set_title("Select folder to scan & import services")
@@ -2465,7 +2503,16 @@ impl NightRunApp {
 
 #[cfg(windows)]
 fn open_in_explorer(path: &str) {
-    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    use std::os::windows::process::CommandExt;
+    let p = std::path::Path::new(path);
+    if p.is_file() {
+        let escaped = path.replace('/', "\\");
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{escaped}\""))
+            .spawn();
+    } else {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
 }
 
 #[cfg(not(windows))]
