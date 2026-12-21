@@ -2756,8 +2756,14 @@ pub fn show(
         }
 
         ui.vertical(|ui| {
-            let log_w = ui.available_width();
+            let used = if state.sidebar_collapsed {
+                0.0
+            } else {
+                sidebar_w + 5.0
+            };
+            let log_w = (total_w - used).max(240.0).min(ui.available_width());
             ui.set_width(log_w);
+            ui.set_max_width(log_w);
             ui.set_min_height(ui.available_height());
             ui.spacing_mut().item_spacing = saved_spacing;
 

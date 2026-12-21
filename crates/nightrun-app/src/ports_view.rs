@@ -4,7 +4,10 @@
 use crate::fonts::semibold;
 use crate::theme::{Palette, Radius, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
-use egui::{Color32, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{
+    Color32, CursorIcon, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
+};
 use nightrun_core::model::{
     FilterState, PortEntry, PortKey, ProtoFilter, RefreshInterval, SortColumn, SortDir, TcpState,
 };
@@ -193,10 +196,15 @@ pub fn show(
             });
         });
 
-    // Header row
-    let avail_w = ui.available_width();
-    let fixed_sum: f32 = COLUMNS.iter().take(COLUMNS.len() - 1).map(|c| c.width).sum();
-    let last_w = (avail_w - fixed_sum - 16.0).max(160.0);
+    // Header row. Columns shrink to the visible panel so the stop icon keeps its own strip.
+    let visible_right = ui
+        .clip_rect()
+        .right()
+        .min(ui.ctx().content_rect().right());
+    let avail_w = (visible_right - ui.max_rect().left())
+        .min(ui.available_width())
+        .max(160.0);
+    let widths = column_widths(avail_w);
 
     let (header_rect, _) = ui.allocate_exact_size(vec2(avail_w, 26.0), Sense::hover());
     ui.painter().rect_filled(header_rect, 0.0, p.panel_bg);
@@ -210,38 +218,41 @@ pub fn show(
 
     let mut hx = header_rect.left() + 8.0;
     for (idx, col) in COLUMNS.iter().enumerate() {
-        let w = if idx == COLUMNS.len() - 1 { last_w } else { col.width };
-        let cell_rect = Rect::from_min_size(pos2(hx, header_rect.top()), vec2(w, header_rect.height()));
-        let resp = ui.interact(cell_rect, ui.scope_id().with(("hdr", idx)), Sense::click());
-        let is_sorted = filter.sort_col == col.col;
-        if resp.hovered() {
-            ui.painter().rect_filled(cell_rect, 0.0, p.hover.gamma_multiply(0.5));
-        }
-        let fg = if is_sorted { p.accent } else { p.text_dim };
-        let label = if is_sorted {
-            let arrow = match filter.sort_dir {
-                SortDir::Asc => " ↑",
-                SortDir::Desc => " ↓",
-            };
-            format!("{}{arrow}", col.label)
-        } else {
-            col.label.to_string()
-        };
-        let galley = ui.painter().layout_no_wrap(label, semibold(10.5), fg);
-        ui.painter().galley(
-            pos2(cell_rect.left() + 4.0, cell_rect.center().y - galley.size().y / 2.0),
-            galley,
-            fg,
-        );
-        if resp.pointer().clicked() {
-            if is_sorted {
-                filter.sort_dir = filter.sort_dir.toggle();
-            } else {
-                filter.sort_col = col.col;
-                filter.sort_dir = match col.col {
-                    SortColumn::Cpu | SortColumn::Memory => SortDir::Desc,
-                    _ => SortDir::Asc,
+        let w = widths[idx];
+        if w >= 8.0 {
+            let cell_rect =
+                Rect::from_min_size(pos2(hx, header_rect.top()), vec2(w, header_rect.height()));
+            let resp = ui.interact(cell_rect, ui.scope_id().with(("hdr", idx)), Sense::click());
+            let is_sorted = filter.sort_col == col.col;
+            if resp.hovered() {
+                ui.painter().rect_filled(cell_rect, 0.0, p.hover.gamma_multiply(0.5));
+            }
+            let fg = if is_sorted { p.accent } else { p.text_dim };
+            let label = if is_sorted {
+                let arrow = match filter.sort_dir {
+                    SortDir::Asc => " ↑",
+                    SortDir::Desc => " ↓",
                 };
+                format!("{}{arrow}", col.label)
+            } else {
+                col.label.to_string()
+            };
+            let galley = ui.painter().layout_no_wrap(label, semibold(10.5), fg);
+            ui.painter().with_clip_rect(cell_rect).galley(
+                pos2(cell_rect.left() + 4.0, cell_rect.center().y - galley.size().y / 2.0),
+                galley,
+                fg,
+            );
+            if resp.pointer().clicked() {
+                if is_sorted {
+                    filter.sort_dir = filter.sort_dir.toggle();
+                } else {
+                    filter.sort_col = col.col;
+                    filter.sort_dir = match col.col {
+                        SortColumn::Cpu | SortColumn::Memory => SortDir::Desc,
+                        _ => SortDir::Asc,
+                    };
+                }
             }
         }
         hx += w;
@@ -318,9 +329,11 @@ pub fn show(
                 let cy = row_rect.center().y;
                 let mono = FontId::monospace(if compact { 11.5 } else { TextSize::SM });
                 let body_font = FontId::proportional(if compact { 11.5 } else { TextSize::SM });
+                // Action strip stays reserved so icons never sit on cell text.
+                let content_right = row_rect.right() - ACTIONS_W;
 
-                // 0: PORT + Pin dot
-                let w0 = COLUMNS[0].width;
+                // 0: PORT + Pin dot. Click the number to open the port in a browser.
+                let w0 = widths[0];
                 if is_pinned {
                     let pin_r = Rect::from_center_size(pos2(cx + 8.0, cy), vec2(11.0, 11.0));
                     widgets::paint_icon(ui.painter(), pin_r, Icon::PinFilled, p.modified);
@@ -332,15 +345,40 @@ pub fn show(
                     semibold(if compact { 12.0 } else { TextSize::MD }),
                     port_color,
                 );
+                let port_text_w = port_g.size().x;
+                let port_text_h = port_g.size().y;
                 ui.painter().galley(
-                    pos2(port_x, cy - port_g.size().y / 2.0),
+                    pos2(port_x, cy - port_text_h / 2.0),
                     port_g,
                     port_color,
                 );
+                let port_hit = Rect::from_min_size(
+                    pos2(port_x - 2.0, row_rect.top()),
+                    vec2(port_text_w + 8.0, row_h),
+                );
+                let port_resp = ui
+                    .interact(
+                        port_hit,
+                        ui.scope_id().with(("open-port", entry_key.clone())),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Open in browser");
+                if port_resp.hovered() {
+                    let underline_y = cy + port_text_h * 0.5 + 1.0;
+                    ui.painter().line_segment(
+                        [
+                            pos2(port_x, underline_y),
+                            pos2(port_x + port_text_w, underline_y),
+                        ],
+                        Stroke::new(1.0, port_color),
+                    );
+                }
+                let port_clicked = port_resp.clicked();
                 cx += w0;
 
                 // 1: PROTO + v4/v6 badge
-                let w1 = COLUMNS[1].width;
+                let w1 = widths[1];
                 let proto_bg = if entry.protocol == nightrun_core::model::Protocol::Tcp {
                     p.accent.gamma_multiply(0.16)
                 } else {
@@ -371,7 +409,7 @@ pub fn show(
                 cx += w1;
 
                 // 2: STATE colored pill
-                let w2 = COLUMNS[2].width;
+                let w2 = widths[2];
                 let (st_bg, st_fg) = state_colors(&p, entry.state);
                 widgets::paint_badge(
                     ui.painter(),
@@ -383,57 +421,63 @@ pub fn show(
                 cx += w2;
 
                 // 3: LOCAL ADDRESS
-                let w3 = COLUMNS[3].width;
-                paint_cell_text(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(cx, row_rect.top()), vec2(w3 - 4.0, row_h)),
-                    &entry.local_addr,
-                    mono.clone(),
-                    if entry.is_loopback() { p.text } else { p.text_dim },
-                );
+                let w3 = widths[3];
+                if let Some(rect) = clipped_cell(cx, row_rect.top(), w3 - 4.0, row_h, content_right) {
+                    paint_cell_text(
+                        ui.painter(),
+                        rect,
+                        &entry.local_addr,
+                        mono.clone(),
+                        if entry.is_loopback() { p.text } else { p.text_dim },
+                    );
+                }
                 cx += w3;
 
                 // 4: REMOTE
-                let w4 = COLUMNS[4].width;
+                let w4 = widths[4];
                 let remote = entry.remote_display();
-                paint_cell_text(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(cx, row_rect.top()), vec2(w4 - 4.0, row_h)),
-                    &remote,
-                    mono.clone(),
-                    p.text_dim,
-                );
+                if let Some(rect) = clipped_cell(cx, row_rect.top(), w4 - 4.0, row_h, content_right) {
+                    paint_cell_text(ui.painter(), rect, &remote, mono.clone(), p.text_dim);
+                }
                 cx += w4;
 
                 // 5: PROCESS + subtle badges
-                let w5 = COLUMNS[5].width;
+                let w5 = widths[5];
                 let proc_color = if entry.is_system {
                     p.text_dim
                 } else {
                     p.text
                 };
-                paint_cell_text(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(cx, row_rect.top()), vec2(w5 - 4.0, row_h)),
-                    &entry.process_name,
-                    if entry.is_dev { semibold(if compact { 11.5 } else { TextSize::SM }) } else { body_font.clone() },
-                    proc_color,
-                );
+                if let Some(rect) = clipped_cell(cx, row_rect.top(), w5 - 4.0, row_h, content_right) {
+                    paint_cell_text(
+                        ui.painter(),
+                        rect,
+                        &entry.process_name,
+                        if entry.is_dev {
+                            semibold(if compact { 11.5 } else { TextSize::SM })
+                        } else {
+                            body_font.clone()
+                        },
+                        proc_color,
+                    );
+                }
                 cx += w5;
 
                 // 6: PID
-                let w6 = COLUMNS[6].width;
-                paint_cell_text(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(cx, row_rect.top()), vec2(w6 - 4.0, row_h)),
-                    &entry.pid.to_string(),
-                    mono.clone(),
-                    p.text_dim,
-                );
+                let w6 = widths[6];
+                if let Some(rect) = clipped_cell(cx, row_rect.top(), w6 - 4.0, row_h, content_right) {
+                    paint_cell_text(
+                        ui.painter(),
+                        rect,
+                        &entry.pid.to_string(),
+                        mono.clone(),
+                        p.text_dim,
+                    );
+                }
                 cx += w6;
 
                 // 7: CPU%
-                let w7 = COLUMNS[7].width;
+                let w7 = widths[7];
                 let cpu_txt = if entry.cpu_percent >= 0.1 {
                     format!("{:.1}%", entry.cpu_percent)
                 } else {
@@ -446,17 +490,13 @@ pub fn show(
                 } else {
                     p.text_dim
                 };
-                paint_cell_text(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(cx, row_rect.top()), vec2(w7 - 4.0, row_h)),
-                    &cpu_txt,
-                    mono.clone(),
-                    cpu_fg,
-                );
+                if let Some(rect) = clipped_cell(cx, row_rect.top(), w7 - 4.0, row_h, content_right) {
+                    paint_cell_text(ui.painter(), rect, &cpu_txt, mono.clone(), cpu_fg);
+                }
                 cx += w7;
 
                 // 8: RAM MB
-                let w8 = COLUMNS[8].width;
+                let w8 = widths[8];
                 let ram_txt = if entry.memory_mb >= 1024.0 {
                     format!("{:.2} GB", entry.memory_mb / 1024.0)
                 } else if entry.memory_mb > 0.0 {
@@ -464,21 +504,12 @@ pub fn show(
                 } else {
                     "—".to_string()
                 };
-                paint_cell_text(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(cx, row_rect.top()), vec2(w8 - 4.0, row_h)),
-                    &ram_txt,
-                    mono.clone(),
-                    p.text_dim,
-                );
+                if let Some(rect) = clipped_cell(cx, row_rect.top(), w8 - 4.0, row_h, content_right) {
+                    paint_cell_text(ui.painter(), rect, &ram_txt, mono.clone(), p.text_dim);
+                }
                 cx += w8;
 
                 // 9: PROJECT / COMMAND HINT
-                let hint_right = if resp.hovered() {
-                    row_rect.right() - 88.0
-                } else {
-                    row_rect.right() - 8.0
-                };
                 let hint_text = if !entry.project_hint.is_empty() {
                     if !entry.port_label.is_empty() {
                         format!("{} · {}", entry.port_label, entry.project_hint)
@@ -490,64 +521,89 @@ pub fn show(
                 } else {
                     String::new()
                 };
-                if !hint_text.is_empty() && hint_right > cx {
-                    paint_cell_text(
-                        ui.painter(),
-                        Rect::from_min_size(
-                            pos2(cx, row_rect.top()),
-                            vec2(hint_right - cx, row_h),
-                        ),
-                        &hint_text,
-                        body_font,
-                        p.text_dim,
-                    );
+                if !hint_text.is_empty()
+                    && let Some(rect) =
+                        clipped_cell(cx, row_rect.top(), content_right - cx, row_h, content_right)
+                {
+                    paint_cell_text(ui.painter(), rect, &hint_text, body_font, p.text_dim);
                 }
 
-                // Inline hover quick action icons
-                if resp.hovered() {
-                    let bx = row_rect.right() - 82.0;
-                    let btns = [
-                        (bx, Icon::Globe, "Open in browser", 0),
-                        (bx + 26.0, Icon::Pin, if is_pinned { "Unpin port" } else { "Pin port" }, 1),
-                        (bx + 52.0, Icon::Kill, "Kill process", 2),
+                // Action strip: cover any leftover text, then draw icons beside it.
+                let strip = Rect::from_min_max(pos2(content_right, row_rect.top()), row_rect.max);
+                ui.painter().rect_filled(strip, 0.0, bg);
+                let pointer_in_strip = ui.input(|i| {
+                    i.pointer.hover_pos().is_some_and(|pos| strip.contains(pos))
+                });
+                let show_extra = resp.hovered() || pointer_in_strip;
+                let bx = content_right + 2.0;
+                let mut action_clicked = false;
+
+                if show_extra {
+                    let extras = [
+                        (bx, Icon::Globe, "Open in browser", 0u8),
+                        (
+                            bx + 26.0,
+                            Icon::Pin,
+                            if is_pinned { "Unpin port" } else { "Pin port" },
+                            1,
+                        ),
                     ];
-                    for (x, icon, tip, kind) in btns {
+                    for (x, icon, tip, kind) in extras {
                         let br = Rect::from_center_size(pos2(x + 11.0, cy), vec2(22.0, 22.0));
-                        let b_resp = ui.interact(
-                            br,
-                            ui.scope_id().with(("qa", row_idx, kind)),
-                            Sense::click(),
-                        );
-                        if b_resp.hovered() {
-                            ui.painter().rect_filled(
+                        let b_resp = ui
+                            .interact(
                                 br,
-                                Radius::SM,
-                                if kind == 2 {
-                                    p.danger_fill.gamma_multiply(0.28)
-                                } else {
-                                    p.control
-                                },
-                            );
+                                ui.scope_id().with(("qa", entry_key.clone(), kind)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tip);
+                        if b_resp.hovered() {
+                            ui.painter().rect_filled(br, Radius::SM, p.control);
                         }
-                        let ic_col = if kind == 2 && b_resp.hovered() {
-                            p.deleted
-                        } else if kind == 1 && is_pinned {
+                        let ic_col = if kind == 1 && is_pinned {
                             p.modified
                         } else {
                             p.text_dim
                         };
                         widgets::paint_icon(ui.painter(), br, icon, ic_col);
-                        if b_resp.on_hover_text(tip).pointer().clicked() {
-                            match kind {
-                                0 => actions.push(PortsAction::OpenBrowser(entry.browser_url())),
-                                1 => actions.push(PortsAction::TogglePin(entry.local_port)),
-                                _ => actions.push(PortsAction::Kill {
-                                    entry: entry.clone(),
-                                    tree: false,
-                                }),
+                        if b_resp.clicked() {
+                            action_clicked = true;
+                            if kind == 0 {
+                                actions.push(PortsAction::OpenBrowser(entry.browser_url()));
+                            } else {
+                                actions.push(PortsAction::TogglePin(entry.local_port));
                             }
                         }
                     }
+                }
+
+                // Stop is always visible and always hittable, so a hover change cannot eat the click.
+                let stop_r = Rect::from_center_size(pos2(bx + 52.0 + 11.0, cy), vec2(22.0, 22.0));
+                let stop_resp = ui
+                    .interact(
+                        stop_r,
+                        ui.scope_id().with(("qa-stop", entry_key.clone())),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Stop process");
+                if stop_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(stop_r, Radius::SM, p.danger_fill.gamma_multiply(0.28));
+                }
+                widgets::paint_icon(
+                    ui.painter(),
+                    stop_r,
+                    Icon::Close,
+                    p.deleted,
+                );
+                if stop_resp.clicked() {
+                    action_clicked = true;
+                    actions.push(PortsAction::Kill {
+                        entry: entry.clone(),
+                        tree: false,
+                    });
                 }
 
                 // Subtle row divider
@@ -561,10 +617,13 @@ pub fn show(
 
                 // Click / double-click
                 let resp = resp.pointer();
-                if resp.clicked() {
+                if port_clicked {
+                    actions.push(PortsAction::OpenBrowser(entry.browser_url()));
+                    actions.push(PortsAction::Select(entry_key.clone()));
+                } else if resp.clicked() && !action_clicked {
                     actions.push(PortsAction::Select(entry_key.clone()));
                 }
-                if resp.double_clicked() {
+                if resp.double_clicked() && !port_clicked && !action_clicked {
                     actions.push(PortsAction::Inspect(entry_key.clone()));
                 }
 
@@ -672,6 +731,59 @@ fn state_colors(p: &Palette, state: TcpState) -> (Color32, Color32) {
             (p.deleted.gamma_multiply(0.18), p.deleted)
         }
         _ => (p.control, p.text_dim),
+    }
+}
+
+const ACTIONS_W: f32 = 78.0;
+
+/// Fit every column into the panel, leaving a strip on the right for row actions.
+fn column_widths(avail_w: f32) -> Vec<f32> {
+    let mut widths: Vec<f32> = COLUMNS.iter().map(|c| c.width).collect();
+    let budget = (avail_w - 16.0 - ACTIONS_W).max(80.0);
+    let mut sum: f32 = widths.iter().sum();
+    if sum <= budget {
+        let last = widths.len() - 1;
+        widths[last] += budget - sum;
+        return widths;
+    }
+    // Drop the least important columns first so PROCESS stays readable.
+    let mins = [78.0, 68.0, 96.0, 112.0, 78.0, 118.0, 52.0, 56.0, 64.0, 0.0];
+    for idx in [9usize, 8, 7, 6, 4, 3, 5, 2, 1, 0] {
+        if sum <= budget {
+            break;
+        }
+        let reducible = (widths[idx] - mins[idx]).max(0.0);
+        let take = reducible.min(sum - budget);
+        widths[idx] -= take;
+        sum -= take;
+    }
+    // A stub column is worse than hiding it. Drop narrow leftovers from the right.
+    let readable = [70.0, 60.0, 84.0, 96.0, 64.0, 100.0, 48.0, 52.0, 60.0, 80.0];
+    for idx in [9usize, 8, 7, 6] {
+        if widths[idx] > 0.0 && widths[idx] < readable[idx] {
+            sum -= widths[idx];
+            widths[idx] = 0.0;
+        }
+    }
+    if sum < budget {
+        widths[5] += budget - sum;
+        sum = budget;
+    }
+    if sum > budget && sum > 0.0 {
+        let scale = budget / sum;
+        for w in &mut widths {
+            *w *= scale;
+        }
+    }
+    widths
+}
+
+fn clipped_cell(x: f32, top: f32, width: f32, height: f32, right_limit: f32) -> Option<Rect> {
+    let right = (x + width).min(right_limit);
+    if right - x < 12.0 {
+        None
+    } else {
+        Some(Rect::from_min_size(pos2(x, top), vec2(right - x, height)))
     }
 }
 
