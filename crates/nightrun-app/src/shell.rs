@@ -702,6 +702,22 @@ impl NightRunApp {
             return;
         }
 
+        // Ctrl+W on the Ports / RAM Usage tab closes it (run tabs are handled by the tab bar).
+        // Consumed here even while the filter field has focus, so it never reaches a hidden run.
+        if self.active_view == ActiveView::Services
+            && !self.theme_browser.open
+            && (self.is_ports_visible() || self.is_ram_visible())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W))
+        {
+            if self.is_ports_visible() {
+                self.services_ui.ports_tab_open = false;
+                self.services_ui.ports_tab_active = false;
+            } else {
+                self.services_ui.ram_tab_open = false;
+                self.services_ui.ram_tab_active = false;
+            }
+        }
+
         if self.active_view == ActiveView::Services
             && !self.theme_browser.open
             && !self.is_ports_visible()
