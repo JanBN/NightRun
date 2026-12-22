@@ -702,6 +702,21 @@ impl NightRunApp {
             return;
         }
 
+        if self.active_view == ActiveView::Services
+            && !self.theme_browser.open
+            && !self.is_ports_visible()
+            && !self.is_ram_visible()
+        {
+            let runs: Vec<u64> = self
+                .service_mgr
+                .lock()
+                .map(|m| m.runs.iter().map(|r| r.run_id).collect())
+                .unwrap_or_default();
+            if self.services_ui.handle_type_to_search(ctx, &runs) {
+                let _ = config::save_services_view(&self.services_ui.view);
+            }
+        }
+
         let (refresh, focus_f, toggle_insp, v1, v2, v4) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::CTRL, Key::R),

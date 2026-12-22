@@ -148,6 +148,8 @@ pub struct ServicesUiState {
     prev_services_order: Vec<String>,
     pub active_run_id: Option<u64>,
     pub search: String,
+    /// Move keyboard focus to the sidebar search field on the next frame.
+    focus_search: bool,
     pub log_filter: String,
     pub stream_filter: LogStreamFilter,
     pub auto_scroll: bool,
@@ -199,6 +201,7 @@ impl Default for ServicesUiState {
             prev_services_order: Vec::new(),
             active_run_id: None,
             search: String::new(),
+            focus_search: false,
             log_filter: String::new(),
             stream_filter: LogStreamFilter::All,
             auto_scroll: true,
@@ -308,6 +311,64 @@ impl ServicesUiState {
         false
     }
 
+    /// Type-to-filter: text typed while no input field owns the keyboard goes to
+    /// the sidebar search, and Esc clears it. Returns `true` when the query changed.
+    pub fn handle_type_to_search(&mut self, ctx: &egui::Context, runs: &[u64]) -> bool {
+        if self.sidebar_collapsed || egui::Popup::is_any_open(ctx) {
+            return false;
+        }
+        // The read-only log view takes focus on click but has no use for typed text.
+        let focused = ctx.memory(|m| m.focused());
+        let other_input = focused.is_some_and(|id| {
+            id != egui::Id::unique(SEARCH_ID)
+                && !runs.iter().any(|&run| id == log_edit_id(run))
+        });
+        if other_input {
+            return false;
+        }
+
+        // Esc first cancels a drag or multi-selection (handled in `show`).
+        if self.drag.is_none()
+            && self.tab_drag.is_none()
+            && !self.has_multi_selection()
+            && !self.search.is_empty()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.search.clear();
+            self.view.search.clear();
+            self.search_collapsed.clear();
+            if let Some(id) = focused {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            return true;
+        }
+
+        // The focused search field reads its own input.
+        if focused == Some(egui::Id::unique(SEARCH_ID)) {
+            return false;
+        }
+        let mut typed = String::new();
+        let starts_empty = self.search.is_empty();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                egui::Event::Text(text)
+                    if !(starts_empty && typed.is_empty() && text.trim().is_empty()) =>
+                {
+                    typed.push_str(text);
+                    false
+                }
+                _ => true,
+            });
+        });
+        if typed.is_empty() {
+            return false;
+        }
+        self.search.push_str(&typed);
+        self.view.search = self.search.clone();
+        self.focus_search = true;
+        true
+    }
+
     fn has_active_filters(&self) -> bool {
         !self.search.trim().is_empty()
             || self.view.running_only
@@ -375,6 +436,12 @@ impl ServicesUiState {
         self.view.errors_only = false;
         self.view.runner_filter = None;
     }
+}
+
+const SEARCH_ID: &str = "svc-sidebar-search";
+
+fn log_edit_id(run_id: u64) -> egui::Id {
+    egui::Id::unique(("svc-log-edit", run_id))
 }
 
 fn normalized_group(raw: &str) -> String {
@@ -2095,12 +2162,24 @@ pub fn show(
                                 } else {
                                     "Search services, commands, ports…"
                                 };
-                                widgets::clearable_text_edit(
+                                let search_resp = widgets::clearable_text_edit(
                                     ui,
                                     &mut state.search,
                                     Some(input_w),
-                                    |te| te.hint_text(hint),
+                                    |te| te.id(egui::Id::unique(SEARCH_ID)).hint_text(hint),
                                 );
+                                if std::mem::take(&mut state.focus_search) {
+                                    search_resp.request_focus();
+                                    // Keep typing after the text already entered.
+                                    let mut te_state =
+                                        egui::TextEdit::load_state(ui.ctx(), search_resp.id)
+                                            .unwrap_or_default();
+                                    let end = egui::text::CCursor::new(state.search.chars().count());
+                                    te_state
+                                        .cursor
+                                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                    te_state.store(ui.ctx(), search_resp.id);
+                                }
                                 if has_query {
                                     let groups_only = state.view.search_groups_only;
                                     let tooltip = if groups_only {
@@ -6944,7 +7023,7 @@ fn render_run_console_workbench(
                 };
 
                 let mut read_only_text = combined.as_str();
-                let log_edit_id = egui::Id::unique(("svc-log-edit", run.run_id));
+                let log_edit_id = log_edit_id(run.run_id);
                 let dragging_log_selection = ui.is_being_dragged(log_edit_id)
                     && ui.input(|i| i.pointer.primary_down());
                 egui::ScrollArea::both()
@@ -7999,6 +8078,39 @@ mod tests {
         state.view.search_groups_only = true;
         assert!(matches_service(&in_night_group, &manager, &snapshot, &state, "night"));
         assert!(!matches_service(&named_night_other_group, &manager, &snapshot, &state, "night"));
+    }
+
+    #[test]
+    fn typing_anywhere_fills_the_search_and_escape_clears_it() {
+        let ctx = egui::Context::default();
+        let mut state = ServicesUiState::default();
+        let frame = |state: &mut ServicesUiState, event: egui::Event| {
+            let input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut changed = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                changed = state.handle_type_to_search(ui.ctx(), &[]);
+            });
+            output.textures_delta.clear();
+            changed
+        };
+
+        assert!(!frame(&mut state, egui::Event::Text(" ".into())));
+        assert!(frame(&mut state, egui::Event::Text("git".into())));
+        assert_eq!(state.search, "git");
+        assert_eq!(state.view.search, "git");
+
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(frame(&mut state, escape));
+        assert!(state.search.is_empty() && state.view.search.is_empty());
     }
 
     #[test]
