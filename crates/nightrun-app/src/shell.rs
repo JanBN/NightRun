@@ -11,6 +11,7 @@ use nightrun_core::model::{
 };
 use nightrun_core::tree;
 
+use crate::button_bar::BarAction;
 use crate::command_palette::{self, CommandAction, CommandPalette, PaletteResult};
 use crate::dialogs::{
     self, ConfirmKillDialog, ConfirmKillResult, GroupDialog, GroupDialogResult, ServiceDialog,
@@ -144,6 +145,7 @@ impl NightRunApp {
                     &self.services,
                     &*mgr,
                     &self.filter.pinned_ports,
+                    &self.services_ui.view.group_meta,
                     &mut hud_actions,
                 );
                 mgr.running_count()
@@ -303,6 +305,7 @@ impl NightRunApp {
             });
 
         self.show_modals(&ctx);
+        self.update_quick_scan(&ctx);
         self.show_toasts(&ctx);
 
         // Keep window geometry saved lazily.
@@ -418,8 +421,69 @@ impl NightRunApp {
                     self.process_explorer =
                         Some(ProcessExplorerDialog::open_all(&self.settings.process_explorer));
                 }
+
+                // The button bar takes what is left between the title and the icons.
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    self.button_bar_ui(ui, &ctx);
+                });
             });
         });
+    }
+
+    fn button_bar_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let incoming = self.services_ui.dragged_services(&self.services);
+        let mut actions = Vec::new();
+        let saved = match self.service_mgr.lock() {
+            Ok(mgr) => {
+                self.button_bar
+                    .show(ui, &self.services, &mgr, &incoming, &mut actions)
+            }
+            Err(_) => return,
+        };
+        if let Err(e) = saved {
+            self.toast(true, format!("Failed to save the button bar: {e}"));
+        }
+        for action in actions {
+            match action {
+                BarAction::Service(act) => {
+                    if matches!(
+                        act,
+                        ServicesAction::Start(_)
+                            | ServicesAction::StartRun(_)
+                            | ServicesAction::Restart(_)
+                    ) {
+                        self.active_view = ActiveView::Services;
+                    }
+                    self.dispatch_services(vec![act], ctx);
+                }
+                BarAction::Reveal(id) => {
+                    self.show_services_view(ctx);
+                    self.services_ui.reveal_service(&id);
+                    let _ = config::save_services_view(&self.services_ui.view);
+                }
+                BarAction::Focus(id) => {
+                    self.show_services_view(ctx);
+                    let run = self
+                        .service_mgr
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.latest_run_for_service(&id).map(|r| r.run_id));
+                    self.services_ui.selected_id = Some(id);
+                    self.services_ui.active_run_id = run;
+                }
+            }
+        }
+    }
+
+    fn show_services_view(&mut self, ctx: &egui::Context) {
+        if self.theme_browser.open {
+            self.close_themes_browser(ctx);
+        }
+        self.active_view = ActiveView::Services;
+        self.services_ui.ports_tab_active = false;
+        self.services_ui.ram_tab_active = false;
     }
 
     fn activity_bar(&mut self, ui: &mut Ui) {
@@ -962,6 +1026,9 @@ impl NightRunApp {
                 ServicesAction::AddNewInGroup(group) => {
                     self.service_dialog = Some(ServiceDialog::new_in_group(&group));
                 }
+                ServicesAction::QuickScan { deep } => {
+                    self.start_quick_scan(ctx, deep);
+                }
                 ServicesAction::ImportFolder => {
                     self.open_import_folder_picker(ctx);
                 }
@@ -986,6 +1053,11 @@ impl NightRunApp {
                         } else {
                             self.toast(false, "Duplicated service.");
                         }
+                    }
+                }
+                ServicesAction::AddToButtonBar(ids) => {
+                    if let Err(e) = self.button_bar.add(&ids) {
+                        self.toast(true, format!("Failed to save the button bar: {e}"));
                     }
                 }
                 ServicesAction::TogglePin(id) => {
@@ -1038,6 +1110,7 @@ impl NightRunApp {
                 }
                 ServicesAction::Delete(id) => {
                     self.service_mgr.lock().unwrap().remove_service(&id, &self.snapshot);
+                    self.ignore_scripts(|s| s.id == id);
                     self.services.retain(|s| s.id != id);
                     if self.services_ui.selected_id.as_deref() == Some(id.as_str()) {
                         self.services_ui.selected_id = self.services.first().map(|s| s.id.clone());
@@ -1450,6 +1523,7 @@ impl NightRunApp {
                             mgr.remove_service(id, &self.snapshot);
                         }
                     }
+                    self.ignore_scripts(|s| id_set.contains(s.id.as_str()));
                     self.services.retain(|s| !id_set.contains(s.id.as_str()));
                     if self
                         .services_ui
@@ -1588,6 +1662,10 @@ impl NightRunApp {
     }
 
     fn show_modals(&mut self, ctx: &egui::Context) {
+        if let Err(e) = self.button_bar.show_dialog(ctx, &self.services) {
+            self.toast(true, format!("Failed to save the button bar: {e}"));
+        }
+
         // Command Palette
         if let Some(mut pal) = self.command_palette.take() {
             let has_sel = self.selected_key.is_some();
@@ -1719,6 +1797,10 @@ impl NightRunApp {
                             run.icon = cfg.icon;
                         }
                     }
+                    self.ignore_scripts(|s| {
+                        s.id == cfg.id
+                            && (s.command != cfg.command || s.working_dir != cfg.working_dir)
+                    });
                     if let Some(existing) = self.services.iter_mut().find(|s| s.id == cfg.id) {
                         *existing = cfg;
                     } else {
@@ -1913,6 +1995,8 @@ impl NightRunApp {
             CommandAction::QuickOpen => self.quick_open = Some(QuickOpen::default()),
             CommandAction::AddDevService => self.service_dialog = Some(ServiceDialog::new_empty()),
             CommandAction::ImportFolder => self.open_import_folder_picker(ctx),
+            CommandAction::QuickRefresh => self.start_quick_scan(ctx, false),
+            CommandAction::QuickAddNew => self.start_quick_scan(ctx, true),
             CommandAction::StartAllServices => {
                 let errs = self.service_mgr.lock().unwrap().start_all(&self.services);
                 if errs.is_empty() {
@@ -2214,6 +2298,7 @@ impl NightRunApp {
             s.snapshot = self.snapshot.clone();
             s.services = self.services.clone();
             s.pinned_ports = self.filter.pinned_ports.clone();
+            s.group_meta = self.services_ui.view.group_meta.clone();
             let (running_count, run_count) = self
                 .service_mgr
                 .lock()
@@ -2302,6 +2387,7 @@ impl NightRunApp {
                     snapshot,
                     services,
                     pinned_ports,
+                    group_meta,
                     service_mgr,
                     scan_tx,
                     ..
@@ -2323,6 +2409,7 @@ impl NightRunApp {
                                 services,
                                 &*mgr,
                                 pinned_ports,
+                                group_meta,
                                 &mut local_actions,
                             );
                         });

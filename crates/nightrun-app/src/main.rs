@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod button_bar;
+mod button_icons;
 mod command_palette;
 mod auto_hud;
 mod dialogs;
 mod fonts;
 mod hotkey;
 mod import_dialog;
+mod quick_scan_ui;
 mod inspector;
 mod markdown;
 mod mini_hud;
@@ -82,6 +85,7 @@ pub struct NightRunApp {
     pub service_dialog: Option<ServiceDialog>,
     pub group_dialog: Option<GroupDialog>,
     pub import_dialog: Option<ImportDialog>,
+    pub quick_scan: quick_scan_ui::QuickScanState,
     pub process_explorer: Option<ProcessExplorerDialog>,
     pub chord_k_until: Option<Instant>,
     pub active_view: ActiveView,
@@ -100,6 +104,7 @@ pub struct NightRunApp {
     pub services: Vec<DevServiceConfig>,
     pub service_mgr: Arc<Mutex<ServiceManager>>,
     pub services_ui: ServicesUiState,
+    pub button_bar: button_bar::ButtonBar,
     pub toasts: Vec<(Instant, bool, String)>,
     pub brand_icon: Option<egui::TextureHandle>,
     pub last_geom_save: Instant,
@@ -222,6 +227,7 @@ impl NightRunApp {
             service_dialog: None,
             group_dialog: None,
             import_dialog: None,
+            quick_scan: Default::default(),
             process_explorer: None,
             chord_k_until: None,
             active_view: ActiveView::Services,
@@ -240,6 +246,7 @@ impl NightRunApp {
             services,
             service_mgr,
             services_ui: ServicesUiState::with_view(services_view_cfg),
+            button_bar: button_bar::ButtonBar::load(),
             toasts: Vec::new(),
             brand_icon: load_brand_texture(ctx),
             last_geom_save: Instant::now(),
@@ -431,6 +438,7 @@ impl NightRunApp {
             || self.group_dialog.is_some()
             || self.import_dialog.is_some()
             || self.process_explorer.is_some()
+            || self.button_bar.editing()
     }
 
     pub fn toast(&mut self, is_err: bool, msg: impl Into<String>) {

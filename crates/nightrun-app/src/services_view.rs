@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::fonts::semibold;
 use crate::terminal::{self, TerminalAction, TerminalManager};
 use crate::theme::{Palette, Radius, TextSize};
-use crate::widgets::{self, Icon};
+use crate::widgets::{self, Icon, Pointer as _};
 use egui::{
     Align, Color32, CursorIcon, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, pos2, vec2,
@@ -24,12 +24,15 @@ pub enum ServicesAction {
     AddNew,
     AddNewInGroup(String),
     ImportFolder,
+    /// Add new scripts without asking; `deep` also looks into new folders.
+    QuickScan { deep: bool },
     /// Rescan the folders of a group's services for new scripts/commands.
     RescanGroup { group: String, ids: Vec<String> },
     Edit(String),
     Duplicate(String),
     Delete(String),
     TogglePin(String),
+    AddToButtonBar(Vec<String>),
     MoveToGroup { id: String, group: String },
     MoveRelative { id: String, target_id: String, after: bool, target_group: Option<String> },
     Start(String),
@@ -139,6 +142,7 @@ enum DropTarget {
 pub struct ServicesUiState {
     pub selected_id: Option<String>,
     pub selected_groups: HashSet<String>,
+    pub quick_scan_running: bool,
     group_selection_anchor: Option<String>,
     visible_groups_order: Vec<String>,
     prev_groups_order: Vec<String>,
@@ -166,6 +170,8 @@ pub struct ServicesUiState {
     pub ram_tab_open: bool,
     pub ram_tab_active: bool,
     drag: Option<TreeDrag>,
+    /// Service to expand to and scroll to on this frame.
+    reveal_id: Option<String>,
     tab_drag: Option<u64>,
     /// Run-tab groups collapsed into a single chip (Chrome-style tab groups).
     collapsed_run_groups: HashSet<String>,
@@ -192,6 +198,7 @@ impl Default for ServicesUiState {
         Self {
             selected_id: None,
             selected_groups: HashSet::new(),
+            quick_scan_running: false,
             group_selection_anchor: None,
             visible_groups_order: Vec::new(),
             prev_groups_order: Vec::new(),
@@ -218,6 +225,7 @@ impl Default for ServicesUiState {
             ram_tab_open: false,
             ram_tab_active: false,
             drag: None,
+            reveal_id: None,
             tab_drag: None,
             collapsed_run_groups: HashSet::new(),
             search_collapsed: HashSet::new(),
@@ -239,6 +247,41 @@ impl ServicesUiState {
             search,
             view,
             ..Default::default()
+        }
+    }
+
+    /// Services being dragged in the sidebar: the whole selection when one of it is.
+    pub fn dragged_services(&self, services_list: &[DevServiceConfig]) -> Vec<String> {
+        let Some(TreeDrag::Service(id)) = &self.drag else {
+            return Vec::new();
+        };
+        if self.selected_services.len() > 1 && self.selected_services.contains(id) {
+            services_list
+                .iter()
+                .filter(|s| self.selected_services.contains(&s.id))
+                .map(|s| s.id.clone())
+                .collect()
+        } else {
+            vec![id.clone()]
+        }
+    }
+
+    /// Selects a service and makes its sidebar row visible: filters which might
+    /// hide it are cleared, its groups expand and the list scrolls to it.
+    pub fn reveal_service(&mut self, id: &str) {
+        self.clear_filters();
+        self.clear_multi_selection();
+        self.sidebar_collapsed = false;
+        self.selected_id = Some(id.to_string());
+        self.reveal_id = Some(id.to_string());
+    }
+
+    /// Expands the group `path_key` when it holds the service being revealed.
+    fn expand_for_reveal(&mut self, path_key: &str, items: &[&DevServiceConfig]) {
+        if let Some(id) = &self.reveal_id
+            && items.iter().any(|s| &s.id == id)
+        {
+            self.view.collapsed_groups.remove(path_key);
         }
     }
 
@@ -444,7 +487,7 @@ fn log_edit_id(run_id: u64) -> egui::Id {
     egui::Id::unique(("svc-log-edit", run_id))
 }
 
-fn normalized_group(raw: &str) -> String {
+pub(crate) fn normalized_group(raw: &str) -> String {
     let t = nightrun_core::model::normalize_group_path(raw);
     if t.is_empty() {
         "Ungrouped".to_string()
@@ -453,7 +496,39 @@ fn normalized_group(raw: &str) -> String {
     }
 }
 
-fn runner_accent(runner: ServiceRunner, p: &Palette) -> Color32 {
+/// Two equal-width buttons that rescan the service folders without any dialog.
+fn quick_scan_buttons(ui: &mut Ui, running: bool, actions: &mut Vec<ServicesAction>) {
+    let gap = 6.0;
+    let size = vec2((ui.available_width() - gap) * 0.5, 24.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (label, deep, tip) in [
+            (
+                "⟳  Quick refresh",
+                false,
+                "Add new scripts found in your service folders, without asking",
+            ),
+            (
+                "➕  Quick add new",
+                true,
+                "Also search subfolders and neighboring projects, and add what is new",
+            ),
+        ] {
+            let button = egui::Button::new(RichText::new(label).font(semibold(11.5))).min_size(size);
+            if ui
+                .add_enabled(!running, button)
+                .pointer()
+                .on_hover_text(tip)
+                .on_disabled_hover_text("Scanning…")
+                .clicked()
+            {
+                actions.push(ServicesAction::QuickScan { deep });
+            }
+        }
+    });
+}
+
+pub(crate) fn runner_accent(runner: ServiceRunner, p: &Palette) -> Color32 {
     match runner {
         ServiceRunner::Batch => p.modified,
         ServiceRunner::PowerShell => p.accent,
@@ -462,7 +537,7 @@ fn runner_accent(runner: ServiceRunner, p: &Palette) -> Color32 {
     }
 }
 
-fn color_rgb(col: ServiceColor) -> Color32 {
+pub(crate) fn color_rgb(col: ServiceColor) -> Color32 {
     let (r, g, b) = col.rgb();
     Color32::from_rgb(r, g, b)
 }
@@ -2142,6 +2217,14 @@ pub fn show(
                             });
                         });
 
+                    // ── Quick refresh / quick add new ─────────────────────────
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(10, 2))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            quick_scan_buttons(ui, state.quick_scan_running, actions);
+                        });
+
                     // ── Search box ────────────────────────────────────────────
                     Frame::new()
                         .inner_margin(Margin::symmetric(10, 4))
@@ -2624,6 +2707,9 @@ pub fn show(
                                     );
                                 }
                             }
+
+                            // Nothing left to reveal when its row was not drawn.
+                            state.reveal_id = None;
 
                             // Extra bottom space for comfortable scrolling
                             ui.add_space(16.0);
@@ -3484,6 +3570,7 @@ fn render_group_level<'a>(
                 .filter(|s| manager.runtime(&s.id).is_some_and(|r| r.has_errors()))
                 .count();
             let grp_ids: Vec<String> = sub_items.iter().map(|s| s.id.clone()).collect();
+            state.expand_for_reveal(&path_key, &sub_items);
             let open = state.is_group_open(&path_key, !q.is_empty());
             let folder_color = group_folder_color(&gname, state, dim, p);
 
@@ -3719,6 +3806,7 @@ fn render_hierarchical_group_level<'a>(
                 .filter(|s| manager.runtime(&s.id).is_some_and(|r| r.has_errors()))
                 .count();
             let grp_ids: Vec<String> = b.all_items.iter().map(|s| s.id.clone()).collect();
+            state.expand_for_reveal(&path_key, &b.all_items);
             let open = state.is_group_open(&path_key, !q.is_empty());
             let folder_color = group_folder_color(&b.full_key, state, dim, p);
 
@@ -4385,6 +4473,10 @@ fn render_service_row(
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click_and_drag());
     let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    if state.reveal_id.as_deref() == Some(svc.id.as_str()) {
+        state.reveal_id = None;
+        ui.scroll_to_rect(rect, Some(Align::Center));
+    }
 
     if is_sel {
         ui.painter()
@@ -4800,6 +4892,10 @@ fn render_service_row(
                 actions.push(ServicesAction::StopIds(ids.clone()));
                 ui.close();
             }
+            if ui.button("Add to Button Bar").clicked() {
+                actions.push(ServicesAction::AddToButtonBar(ids.clone()));
+                ui.close();
+            }
             ui.separator();
             ui.menu_button("Set Color", |ui| {
                 for col in ServiceColor::ALL {
@@ -4890,6 +4986,10 @@ fn render_service_row(
             ui.separator();
             if ui.button("Edit…").clicked() {
                 actions.push(ServicesAction::Edit(svc.id.clone()));
+                ui.close();
+            }
+            if ui.button("Add to Button Bar").clicked() {
+                actions.push(ServicesAction::AddToButtonBar(vec![svc.id.clone()]));
                 ui.close();
             }
             if ui.button("Duplicate").clicked() {

@@ -3,6 +3,7 @@
 pub mod classify;
 pub mod config;
 pub mod discovery;
+pub mod quick_scan;
 pub mod export;
 pub mod filter;
 pub mod model;

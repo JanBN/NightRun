@@ -800,6 +800,8 @@ pub struct ServiceViewConfig {
     pub collapsed_groups: HashSet<String>,
     pub group_order: Vec<String>,
     pub group_meta: HashMap<String, ServiceGroupMeta>,
+    /// Scripts the user removed; quick refresh never adds them back.
+    pub ignored_scripts: HashSet<String>,
     pub sidebar_width: Option<f32>,
     /// Font size (in points) used in the service log viewer, independent of UI zoom.
     pub log_font_size: f32,
@@ -828,6 +830,7 @@ impl Default for ServiceViewConfig {
             collapsed_groups: HashSet::new(),
             group_order: Vec::new(),
             group_meta: HashMap::new(),
+            ignored_scripts: HashSet::new(),
             sidebar_width: None,
             log_font_size: DEFAULT_LOG_FONT_SIZE,
         }

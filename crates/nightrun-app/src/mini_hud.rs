@@ -6,7 +6,7 @@
 //! - Expanded (hover / click): card listing all open tabs (running first, then crashed/stopped)
 //!   with Stop / Restart / Play / Close actions.
 //! - A clear "Full" button restores the main window.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
@@ -14,12 +14,16 @@ use egui::{
     Align2, Color32, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
-use nightrun_core::model::{DevServiceConfig, DevServiceState, PortSnapshot};
+use nightrun_core::model::{
+    DevServiceConfig, DevServiceState, PortSnapshot, ServiceColor, ServiceGroupMeta,
+    group_leaf_name,
+};
 use nightrun_core::services::{
     ServiceManager, ServiceRun, find_live_port, find_owned_live_ports,
 };
 
 use crate::fonts::semibold;
+use crate::services_view::{color_rgb, normalized_group};
 use crate::theme::{Palette, Radius, TextSize};
 use crate::widgets::{self, Icon, Pointer as _};
 
@@ -227,6 +231,9 @@ struct RowInfo {
     run_id: u64,
     service_id: String,
     name: String,
+    /// Project / group of the service, shown as a colored chip like in the tab strip.
+    group: String,
+    group_color: ServiceColor,
     st: DevServiceState,
     expected_port: Option<u16>,
     owned_port: Option<u16>,
@@ -242,6 +249,7 @@ fn row_info(
     run: &ServiceRun,
     services: &[DevServiceConfig],
     snapshot: &PortSnapshot,
+    group_meta: &HashMap<String, ServiceGroupMeta>,
 ) -> RowInfo {
     let st = run.runtime.state;
     let svc_opt = services.iter().find(|s| s.id == run.service_id);
@@ -261,7 +269,11 @@ fn row_info(
         live_ports.push((entry.local_port, entry.browser_url()));
         live_ports.sort_by_key(|(p, _)| *p);
     }
+    let group = normalized_group(svc_opt.map_or("", |s| s.group.as_str()));
+    let group_color = group_meta.get(&group).map_or(ServiceColor::Amber, |m| m.color);
     RowInfo {
+        group,
+        group_color,
         run_id: run.run_id,
         service_id: run.service_id.clone(),
         name: run.name.clone(),
@@ -290,11 +302,12 @@ fn visible_runs(
     services: &[DevServiceConfig],
     snapshot: &PortSnapshot,
     service_mgr: &ServiceManager,
+    group_meta: &HashMap<String, ServiceGroupMeta>,
 ) -> Vec<RowInfo> {
     let mut rows: Vec<RowInfo> = service_mgr
         .runs
         .iter()
-        .map(|run| row_info(run, services, snapshot))
+        .map(|run| row_info(run, services, snapshot, group_meta))
         .collect();
     rows.sort_by_key(|r| match r.st {
         DevServiceState::Running | DevServiceState::Starting | DevServiceState::Restarting => 0,
@@ -499,12 +512,13 @@ pub fn show(
     services: &[DevServiceConfig],
     service_mgr: &ServiceManager,
     _pinned_ports: &HashSet<u16>,
+    group_meta: &HashMap<String, ServiceGroupMeta>,
     actions: &mut Vec<MiniHudAction>,
 ) {
     let p = Palette::of(ui);
     let ctx = ui.ctx().clone();
     let (overall, _running_count) = compute_overall_status(service_mgr);
-    let rows = visible_runs(services, snapshot, service_mgr);
+    let rows = visible_runs(services, snapshot, service_mgr, group_meta);
     let active_rows: Vec<&RowInfo> = rows
         .iter()
         .filter(|r| r.st != DevServiceState::Stopped)
@@ -1097,6 +1111,50 @@ fn empty_state(ui: &mut Ui, p: &Palette, title: &str, hint: &str, cta: Option<&s
     clicked
 }
 
+const CHIP_H: f32 = 15.0;
+const CHIP_PAD_X: f32 = 6.0;
+
+/// Lays out the project label (last segment of a nested group) and picks its colors.
+fn group_chip(
+    painter: &egui::Painter,
+    info: &RowInfo,
+    max_w: f32,
+) -> (std::sync::Arc<egui::Galley>, Color32, Color32) {
+    let color = color_rgb(info.group_color);
+    let lum =
+        0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
+    let fg = if lum > 155.0 {
+        Color32::from_rgb(20, 24, 30)
+    } else {
+        Color32::from_rgb(248, 250, 252)
+    };
+    let mut job = LayoutJob::simple(
+        group_leaf_name(&info.group).to_string(),
+        semibold(TextSize::XS - 1.0),
+        fg,
+        (max_w - CHIP_PAD_X * 2.0).max(10.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    (painter.layout_job(job), color, fg)
+}
+
+fn paint_group_chip(
+    painter: &egui::Painter,
+    pos: Pos2,
+    (galley, color, fg): (std::sync::Arc<egui::Galley>, Color32, Color32),
+    dim: bool,
+) {
+    let chip = Rect::from_min_size(pos, vec2(galley.size().x + CHIP_PAD_X * 2.0, CHIP_H));
+    let bg = if dim { color.gamma_multiply(0.6) } else { color };
+    painter.rect_filled(chip, 4.0, bg);
+    painter.galley(
+        pos2(chip.left() + CHIP_PAD_X, chip.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
 /// One monitor row: status + name, a detail line (port · uptime · RAM), and actions.
 fn service_row(
     ui: &mut Ui,
@@ -1195,14 +1253,29 @@ fn service_row(
         p.text
     };
     let painter = ui.painter();
-    paint_trunc(
-        painter,
-        pos2(text_x, rect.top() + 7.0),
-        &info.name,
+    // Project chip first, then the service name, which gets the remaining width.
+    let chip = group_chip(painter, info, text_w * 0.45);
+    let chip_w = chip.0.size().x + CHIP_PAD_X * 2.0;
+    let mut name_job = LayoutJob::simple(
+        info.name.clone(),
         semibold(TextSize::MD),
         name_color,
-        text_w,
+        (text_w - chip_w - 6.0).max(10.0),
     );
+    name_job.wrap.max_rows = 1;
+    name_job.wrap.break_anywhere = true;
+    let name_galley = painter.layout_job(name_job);
+    // Chip top and port chip bottom are equally far from the row edges.
+    let line_cy = rect.top() + 15.0;
+    paint_group_chip(
+        painter,
+        pos2(text_x, line_cy - CHIP_H * 0.5),
+        chip,
+        stopped,
+    );
+    // The glyphs sit low in their line box, so lift the name by a point.
+    let name_pos = pos2(text_x + chip_w + 6.0, line_cy - name_galley.size().y * 0.5 - 1.0);
+    painter.galley(name_pos, name_galley, name_color);
 
     let port = info.live_port.or(info.expected_port);
     let show_chips = matches!(st, DevServiceState::Running | DevServiceState::Starting)
@@ -1214,7 +1287,7 @@ fn service_row(
         let chip_pad_x = 5.0;
         let chip_gap = 4.0;
         let max_x = rect.right() - btns_w - 4.0;
-        let chip_y = rect.top() + 25.0;
+        let chip_y = rect.top() + 24.5;
         let mut cx = text_x;
 
         for (p_num, url) in &info.live_ports {
@@ -1340,7 +1413,7 @@ fn service_row(
         };
         paint_trunc(
             painter,
-            pos2(text_x, rect.top() + 26.0),
+            pos2(text_x, rect.top() + 25.5),
             &detail,
             FontId::monospace(TextSize::XS),
             detail_color,

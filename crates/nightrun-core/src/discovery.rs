@@ -11,7 +11,7 @@ const MAX_DEPTH: usize = 12;
 const MAX_CANDIDATES: usize = 500;
 const MAX_SCRIPT_SNIFF_BYTES: u64 = 8 * 1024;
 
-const IGNORED_DIRS: &[&str] = &[
+pub(crate) const IGNORED_DIRS: &[&str] = &[
     "node_modules",
     ".git",
     ".hg",
@@ -381,7 +381,7 @@ fn walk_dir(
     }
 }
 
-fn inspect_file(
+pub(crate) fn inspect_file(
     root: &Path,
     path: &Path,
     report: &mut DiscoveryReport,

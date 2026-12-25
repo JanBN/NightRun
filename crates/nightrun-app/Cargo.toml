@@ -11,6 +11,7 @@ image = { version = "0.25.10", default-features = false, features = ["default-fo
 nightrun-core = { path = "../nightrun-core" }
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }
+resvg = "0.51"
 rfd = "0.18"
 serde.workspace = true
 serde_json.workspace = true
@@ -20,4 +21,5 @@ vt100 = "0.18"
 zip.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
