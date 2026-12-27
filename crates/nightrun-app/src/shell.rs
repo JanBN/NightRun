@@ -2349,14 +2349,20 @@ impl NightRunApp {
             s.pinned_ports = self.filter.pinned_ports.clone();
             s.hidden_services = self.settings.hud_hidden_services.clone();
             s.group_meta = self.services_ui.view.group_meta.clone();
-            let (running_count, run_count) = self
+            // An open HUD stays while the user is in it, even after hiding its last service.
+            let in_use = s.visible && s.hud_state.expanded;
+            let (running_count, has_content) = self
                 .service_mgr
                 .lock()
-                .map(|m| (m.running_count(), m.runs.len()))
-                .unwrap_or((0, 0));
+                .map(|m| {
+                    let runs = m.runs.iter().map(|r| (r.runtime.state, r.service_id.as_str()));
+                    let has_pill = mini_hud::has_pill_content(runs, &s.hidden_services);
+                    (m.running_count(), has_pill || (in_use && !m.runs.is_empty()))
+                })
+                .unwrap_or((0, false));
             s.running_count = running_count;
-            s.run_count = run_count;
-            if run_count == 0 {
+            s.has_content = has_content;
+            if !has_content {
                 s.visible = false;
             }
             s.visible
@@ -2384,7 +2390,7 @@ impl NightRunApp {
             let mut local_actions = Vec::new();
             let mut is_visible = false;
             let mut running_count = 0;
-            let mut run_count = 0;
+            let mut has_content = false;
             let mut acted = false;
 
             if let Ok(mut s) = shared.lock() {
@@ -2398,7 +2404,7 @@ impl NightRunApp {
                     return;
                 }
 
-                if s.run_count == 0 {
+                if !s.has_content {
                     s.visible = false;
                     hud_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     return;
@@ -2512,7 +2518,9 @@ impl NightRunApp {
                         hud_ctx.request_repaint();
                     }
                     running_count = mgr.running_count();
-                    run_count = mgr.runs.len();
+                    let runs = mgr.runs.iter().map(|r| (r.runtime.state, r.service_id.as_str()));
+                    has_content = mini_hud::has_pill_content(runs, hidden_services)
+                        || (hud_state.expanded && !mgr.runs.is_empty());
                 }
 
                 if let (Some(dur), Some(tx)) = (burst_dur, scan_tx.as_ref()) {
@@ -2520,9 +2528,9 @@ impl NightRunApp {
                 }
 
                 s.running_count = running_count;
-                s.run_count = run_count;
+                s.has_content = has_content;
 
-                if run_count == 0 {
+                if !has_content {
                     s.visible = false;
                     is_visible = false;
                     hud_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

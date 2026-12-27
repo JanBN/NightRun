@@ -37,7 +37,8 @@ pub struct AutoHudShared {
     pub(crate) scan_tx: Option<Sender<crate::ScanCmd>>,
     pub pending_actions: Vec<MiniHudAction>,
     pub running_count: usize,
-    pub run_count: usize,
+    /// False when there is nothing to show; the HUD then stays off screen.
+    pub has_content: bool,
 }
 
 pub struct AutoHudWatcher {
@@ -131,8 +132,8 @@ fn watcher_loop(
             continue;
         }
 
-        let has_runs = shared.lock().map(|s| s.run_count > 0).unwrap_or(false);
-        if !has_runs {
+        let has_content = shared.lock().map(|s| s.has_content).unwrap_or(false);
+        if !has_content {
             unfocused_since = None;
             if last_visible {
                 last_visible = false;

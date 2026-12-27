@@ -359,6 +359,24 @@ fn collapsed_status(items: &[&RowInfo]) -> OverallStatus {
     }
 }
 
+/// Whether the collapsed pill has a reason to be on screen: an active tab that is
+/// not hidden from it, or, with nothing active, any tab that is not hidden.
+pub fn has_pill_content<'a>(
+    runs: impl Iterator<Item = (DevServiceState, &'a str)>,
+    hidden: &HashSet<String>,
+) -> bool {
+    let (mut any_active, mut shown_active, mut shown) = (false, false, false);
+    for (st, service_id) in runs {
+        let active = st != DevServiceState::Stopped;
+        any_active |= active;
+        if !hidden.contains(service_id) {
+            shown = true;
+            shown_active |= active;
+        }
+    }
+    if any_active { shown_active } else { shown }
+}
+
 fn summary_text(service_mgr: &ServiceManager) -> String {
     let (mut running, mut starting, mut failed) = (0, 0, 0);
     for run in &service_mgr.runs {
@@ -541,8 +559,6 @@ pub fn show(
         .iter()
         .filter(|r| r.st != DevServiceState::Stopped && !hidden.contains(&r.service_id))
         .collect();
-    let all_hidden = active_rows.is_empty()
-        && rows.iter().any(|r| r.st != DevServiceState::Stopped);
 
     // Animate smoothly only while a service is building/starting.
     if overall == OverallStatus::Building {
@@ -583,7 +599,6 @@ pub fn show(
             state,
             collapsed_status(&active_rows),
             &active_rows,
-            all_hidden,
             service_mgr,
             &p,
             &ctx,
@@ -699,7 +714,6 @@ fn show_collapsed(
     state: &mut MiniHudState,
     overall: OverallStatus,
     items: &[&RowInfo],
-    all_hidden: bool,
     service_mgr: &ServiceManager,
     p: &Palette,
     ctx: &egui::Context,
@@ -748,8 +762,7 @@ fn show_collapsed(
 
             if items.is_empty() {
                 let glyph_rect = Rect::from_center_size(c, vec2(14.0, 14.0));
-                let glyph = if all_hidden { Icon::EyeOff } else { Icon::Play };
-                widgets::paint_icon(painter, glyph_rect, glyph, p.text_dim);
+                widgets::paint_icon(painter, glyph_rect, Icon::Play, p.text_dim);
             } else {
                 let visible = items.len().min(MAX_COLLAPSED_CIRCLES);
                 let multi = visible > 1;
@@ -1513,4 +1526,23 @@ fn pill_button(
     );
 
     resp.on_hover_text(tooltip).pointer()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DevServiceState::{Running, Stopped};
+
+    #[test]
+    fn pill_is_gone_when_only_hidden_services_would_be_in_it() {
+        let hidden = HashSet::from(["db".to_string()]);
+        let has = |runs: &[(DevServiceState, &str)]| has_pill_content(runs.iter().copied(), &hidden);
+
+        assert!(!has(&[]));
+        assert!(!has(&[(Running, "db")]));
+        assert!(!has(&[(Stopped, "db")]));
+        assert!(!has(&[(Running, "db"), (Stopped, "web")]));
+        assert!(has(&[(Running, "db"), (Running, "web")]));
+        assert!(has(&[(Stopped, "db"), (Stopped, "web")]));
+    }
 }
