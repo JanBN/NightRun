@@ -30,6 +30,7 @@ pub struct AutoHudShared {
     pub hud_drained_snapshot: Option<PortSnapshot>,
     pub services: Vec<DevServiceConfig>,
     pub pinned_ports: HashSet<u16>,
+    pub hidden_services: HashSet<String>,
     pub group_meta: HashMap<String, ServiceGroupMeta>,
     pub service_mgr: Option<Arc<Mutex<ServiceManager>>>,
     pub scan_rx: Option<Arc<Mutex<Receiver<PortSnapshot>>>>,

@@ -475,6 +475,32 @@ impl ServiceManager {
         seen.len()
     }
 
+    /// Config behind `service_id`: the configured service, else (a script launched
+    /// without saving it) rebuilt from its run tab.
+    pub fn config_for(
+        &self,
+        services: &[DevServiceConfig],
+        service_id: &str,
+    ) -> Option<DevServiceConfig> {
+        services
+            .iter()
+            .find(|s| s.id == service_id)
+            .cloned()
+            .or_else(|| {
+                let run = self.latest_run_for_service(service_id)?;
+                Some(DevServiceConfig {
+                    id: run.service_id.clone(),
+                    name: run.name.clone(),
+                    command: run.command.clone(),
+                    working_dir: run.working_dir.clone(),
+                    runner: run.runner,
+                    color: run.color,
+                    icon: run.icon,
+                    ..Default::default()
+                })
+            })
+    }
+
     /// Always spawn a new run tab for `cfg` (allows running the same service multiple times).
     pub fn start_new_run(&mut self, cfg: &DevServiceConfig) -> Result<u64, String> {
         if cfg.command.trim().is_empty() {

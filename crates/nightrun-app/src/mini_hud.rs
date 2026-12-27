@@ -216,6 +216,8 @@ pub enum MiniHudAction {
     /// Leave the HUD and show this tab in the full window.
     OpenRun { run_id: u64, service_id: String },
     OpenBrowser(String),
+    /// Show or hide this service in the collapsed pill.
+    SetCollapsedHidden { service_id: String, hidden: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,6 +343,20 @@ fn compute_overall_status(service_mgr: &ServiceManager) -> (OverallStatus, usize
         OverallStatus::Idle
     };
     (status, running_count)
+}
+
+/// Same priority as [`compute_overall_status`], limited to the tabs the pill shows.
+fn collapsed_status(items: &[&RowInfo]) -> OverallStatus {
+    let has = |st| items.iter().any(|r| r.st == st);
+    if has(DevServiceState::Starting) || has(DevServiceState::Restarting) {
+        OverallStatus::Building
+    } else if has(DevServiceState::Crashed) {
+        OverallStatus::Crashed
+    } else if has(DevServiceState::Running) {
+        OverallStatus::Running
+    } else {
+        OverallStatus::Idle
+    }
 }
 
 fn summary_text(service_mgr: &ServiceManager) -> String {
@@ -505,6 +521,7 @@ fn paint_mini_plug(painter: &egui::Painter, c: Pos2, scale: f32, color: Color32)
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     state: &mut MiniHudState,
@@ -513,6 +530,7 @@ pub fn show(
     service_mgr: &ServiceManager,
     _pinned_ports: &HashSet<u16>,
     group_meta: &HashMap<String, ServiceGroupMeta>,
+    hidden: &HashSet<String>,
     actions: &mut Vec<MiniHudAction>,
 ) {
     let p = Palette::of(ui);
@@ -521,8 +539,10 @@ pub fn show(
     let rows = visible_runs(services, snapshot, service_mgr, group_meta);
     let active_rows: Vec<&RowInfo> = rows
         .iter()
-        .filter(|r| r.st != DevServiceState::Stopped)
+        .filter(|r| r.st != DevServiceState::Stopped && !hidden.contains(&r.service_id))
         .collect();
+    let all_hidden = active_rows.is_empty()
+        && rows.iter().any(|r| r.st != DevServiceState::Stopped);
 
     // Animate smoothly only while a service is building/starting.
     if overall == OverallStatus::Building {
@@ -561,8 +581,9 @@ pub fn show(
         show_collapsed(
             ui,
             state,
-            overall,
+            collapsed_status(&active_rows),
             &active_rows,
+            all_hidden,
             service_mgr,
             &p,
             &ctx,
@@ -574,6 +595,7 @@ pub fn show(
             state,
             overall,
             &rows,
+            hidden,
             service_mgr,
             &p,
             &ctx,
@@ -633,7 +655,15 @@ pub fn show(
             target_collapsed[0],
             target_collapsed[1],
         )));
-        if let Some(pill_pos) = state.collapsed_pos {
+        if let Some(mut pill_pos) = state.collapsed_pos {
+            // The pill may have changed width while expanded; keep its right edge put.
+            if state.anchor_right
+                && let Some(old) = state.collapsed_size
+            {
+                pill_pos.x += old[0] - target_collapsed[0];
+            }
+            state.collapsed_pos = Some(pill_pos);
+            state.collapsed_size = Some(target_collapsed);
             state.last_applied_pos = Some(pill_pos);
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pill_pos));
         }
@@ -669,6 +699,7 @@ fn show_collapsed(
     state: &mut MiniHudState,
     overall: OverallStatus,
     items: &[&RowInfo],
+    all_hidden: bool,
     service_mgr: &ServiceManager,
     p: &Palette,
     ctx: &egui::Context,
@@ -717,7 +748,8 @@ fn show_collapsed(
 
             if items.is_empty() {
                 let glyph_rect = Rect::from_center_size(c, vec2(14.0, 14.0));
-                widgets::paint_icon(painter, glyph_rect, Icon::Play, p.text_dim);
+                let glyph = if all_hidden { Icon::EyeOff } else { Icon::Play };
+                widgets::paint_icon(painter, glyph_rect, glyph, p.text_dim);
             } else {
                 let visible = items.len().min(MAX_COLLAPSED_CIRCLES);
                 let multi = visible > 1;
@@ -849,6 +881,7 @@ fn show_expanded(
     state: &mut MiniHudState,
     overall: OverallStatus,
     rows: &[RowInfo],
+    hidden: &HashSet<String>,
     service_mgr: &ServiceManager,
     p: &Palette,
     ctx: &egui::Context,
@@ -1038,7 +1071,7 @@ fn show_expanded(
                 let mut list = |ui: &mut Ui| {
                     ui.spacing_mut().item_spacing.y = ROW_GAP;
                     for info in rows {
-                        service_row(ui, info, t, p, actions);
+                        service_row(ui, info, hidden.contains(&info.service_id), t, p, actions);
                     }
                 };
                 if rows.len() > MAX_VISIBLE_ROWS {
@@ -1159,6 +1192,7 @@ fn paint_group_chip(
 fn service_row(
     ui: &mut Ui,
     info: &RowInfo,
+    collapsed_hidden: bool,
     t: f32,
     p: &Palette,
     actions: &mut Vec<MiniHudAction>,
@@ -1208,9 +1242,9 @@ fn service_row(
 
     // Right-side action buttons (computed first so text can avoid them).
     let n_btns = if st == DevServiceState::Running || !st.is_active() {
-        2
+        3
     } else {
-        1
+        2
     };
     let btns_w = n_btns as f32 * (ICON_BTN + 2.0) + 6.0;
     let mut bx = rect.right() - 6.0 - ICON_BTN / 2.0;
@@ -1242,6 +1276,18 @@ fn service_row(
                 service_id: info.service_id.clone(),
             });
         }
+    }
+
+    let (eye, tip) = if collapsed_hidden {
+        (Icon::EyeOff, "Hidden in the collapsed HUD. Click to show it there")
+    } else {
+        (Icon::Eye, "Shown in the collapsed HUD. Click to hide it there")
+    };
+    if button(ui, eye, tip) {
+        actions.push(MiniHudAction::SetCollapsedHidden {
+            service_id: info.service_id.clone(),
+            hidden: !collapsed_hidden,
+        });
     }
 
     // Name + detail line.

@@ -63,6 +63,8 @@ pub enum Icon {
     Layers,
     MiniHud,
     Plug,
+    Eye,
+    EyeOff,
 }
 
 /// Map a configurable `ServiceIcon` to a vector `Icon`, or `None` for the default.
@@ -247,6 +249,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 StrokeKind::Middle,
             );
             line(&[(-4.5, 2.0), (-4.5, -4.5), (2.0, -4.5)]);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            arc(0.0, 4.0, 6.8, 220.0, 320.0);
+            arc(0.0, -4.0, 6.8, 40.0, 140.0);
+            painter.circle_filled(c, 1.8, color);
+            if matches!(icon, Icon::EyeOff) {
+                line(&[(-4.8, 4.8), (4.8, -4.8)]);
+            }
         }
         Icon::Pin => {
             line(&[(-2.5, -4.5), (2.5, -4.5)]);

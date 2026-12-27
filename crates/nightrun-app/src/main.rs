@@ -47,7 +47,7 @@ use crate::dialogs::{ConfirmKillDialog, GroupDialog, ServiceDialog};
 use crate::hotkey::GlobalHotkeyManager;
 use crate::import_dialog::ImportDialog;
 use crate::process_explorer::ProcessExplorerDialog;
-use crate::quick_open::QuickOpen;
+use crate::quick_open::{LauncherIndex, QuickOpen};
 use crate::ram_view::RamUiState;
 use crate::services_view::ServicesUiState;
 use crate::settings::{AppSettings, SettingsModal, apply_current_theme};
@@ -80,6 +80,7 @@ pub struct NightRunApp {
     pub theme_picker: Option<ThemePicker>,
     pub command_palette: Option<CommandPalette>,
     pub quick_open: Option<QuickOpen>,
+    pub launcher: LauncherIndex,
     pub confirm_kill: Option<ConfirmKillDialog>,
     pub confirm_delete: Option<(String, Vec<services_view::ServicesAction>)>,
     pub service_dialog: Option<ServiceDialog>,
@@ -214,6 +215,9 @@ impl NightRunApp {
             s.scan_tx = Some(cmd_tx.clone());
         }
 
+        let mut launcher = LauncherIndex::load();
+        launcher.refresh(ctx, &services);
+
         Self {
             ctx: ctx.clone(),
             settings,
@@ -222,6 +226,7 @@ impl NightRunApp {
             theme_picker: None,
             command_palette: None,
             quick_open: None,
+            launcher,
             confirm_kill: None,
             confirm_delete: None,
             service_dialog: None,

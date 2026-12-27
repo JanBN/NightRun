@@ -43,7 +43,7 @@ A native desktop GUI for Windows, built with [egui](https://github.com/emilk/egu
 
 **Quality of life**
 - Light, dark and system theme, **compatible with VS Code themes** (browse and install themes directly from Open VSX)
-- Command palette (`Ctrl+K`, `Ctrl+Shift+P` or `F1`), quick jump to any port, process or service (`Ctrl+P`)
+- Command palette (`Ctrl+K`, `Ctrl+Shift+P` or `F1`), launcher that runs any service or script of any project — `.bat`, `.cmd`, `.ps1`, `.sh`, `package.json`, Cargo, Docker Compose — or jumps to a port (`Ctrl+P`)
 - UI zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`) and compact density
 
 ## Requirements

@@ -64,7 +64,7 @@ const COMMANDS: &[CommandDef] = &[
     CommandDef { action: CommandAction::SwitchPorts, label: "View: Go to Ports Table", shortcut: "Ctrl+1", needs_selection: false },
     CommandDef { action: CommandAction::SwitchServices, label: "View: Go to Dev Services", shortcut: "Ctrl+2", needs_selection: false },
     CommandDef { action: CommandAction::ToggleInspector, label: "View: Toggle Process Inspector", shortcut: "Ctrl+I", needs_selection: false },
-    CommandDef { action: CommandAction::QuickOpen, label: "Go to Port, Process or Service…", shortcut: "Ctrl+P", needs_selection: false },
+    CommandDef { action: CommandAction::QuickOpen, label: "Run Anything: Services, Scripts, Ports…", shortcut: "Ctrl+P", needs_selection: false },
     CommandDef { action: CommandAction::AddDevService, label: "Services: Add New Dev Service…", shortcut: "", needs_selection: false },
     CommandDef { action: CommandAction::ImportFolder, label: "Services: Import Folder / Scripts…", shortcut: "", needs_selection: false },
     CommandDef { action: CommandAction::QuickRefresh, label: "Services: Quick Refresh (new scripts)", shortcut: "", needs_selection: false },

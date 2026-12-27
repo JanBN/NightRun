@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.51"
+version = "0.1.54"
 edition = "2024"
 
 [workspace.dependencies]
@@ -21,3 +21,6 @@ zip = { version = "2.6", default-features = false, features = ["deflate"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.dev]
+debug = "line-tables-only"

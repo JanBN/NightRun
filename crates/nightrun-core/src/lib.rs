@@ -6,6 +6,7 @@ pub mod discovery;
 pub mod quick_scan;
 pub mod export;
 pub mod filter;
+pub mod launcher;
 pub mod model;
 pub mod scanner;
 pub mod services;

@@ -1,12 +1,13 @@
 //! Main application shell: NightDB-style top bar, activity bar, central workspace,
 //! right Process Inspector panel, status bar, shortcuts, modals, and toasts.
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Frame, Key, Margin, Modifiers, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use nightrun_core::config;
 use nightrun_core::export;
 use nightrun_core::filter;
-use nightrun_core::model::{
+use nightrun_core::model::{DevServiceConfig, 
     PortEntry, PortKey, ProtoFilter, RefreshInterval, ServiceGroupMeta, new_id,
 };
 use nightrun_core::tree;
@@ -17,7 +18,6 @@ use crate::dialogs::{
     self, ConfirmKillDialog, ConfirmKillResult, GroupDialog, GroupDialogResult, ServiceDialog,
     ServiceDialogResult,
 };
-use crate::fonts::semibold;
 use crate::import_dialog::{self, ImportDialog, ImportDialogResult};
 use crate::inspector::{self, InspectorAction};
 use crate::mini_hud::{self, MiniHudAction};
@@ -146,6 +146,7 @@ impl NightRunApp {
                     &*mgr,
                     &self.filter.pinned_ports,
                     &self.services_ui.view.group_meta,
+                    &self.settings.hud_hidden_services,
                     &mut hud_actions,
                 );
                 mgr.running_count()
@@ -321,51 +322,13 @@ impl NightRunApp {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
-        let p = Palette::of(ui);
         let ctx = ui.ctx().clone();
 
         ui.horizontal(|ui| {
-            // Brand icon + title
+            // Brand icon
             if let Some(tex) = &self.brand_icon {
                 ui.image((tex.id(), vec2(22.0, 22.0)));
             }
-            ui.label(
-                RichText::new("NightRun")
-                    .font(semibold(TextSize::LG))
-                    .color(p.text),
-            );
-            ui.add_space(6.0);
-
-            let view_label = if self.theme_browser.open {
-                "Themes".to_string()
-            } else if self.is_ports_visible() {
-                "Ports".to_string()
-            } else if self.is_ram_visible() {
-                "RAM Usage".to_string()
-            } else {
-                match self.active_view {
-                    ActiveView::Ports => "Ports".to_string(),
-                    ActiveView::Services => {
-                        let run = self.service_mgr.lock().map(|m| m.running_count()).unwrap_or(0);
-                        if run > 0 {
-                            format!("Services · {run} running")
-                        } else {
-                            "Services".to_string()
-                        }
-                    }
-                    ActiveView::Ram => "RAM Usage".to_string(),
-                }
-            };
-            ui.label(
-                RichText::new("·")
-                    .size(TextSize::MD)
-                    .color(p.text_dim.gamma_multiply(0.6)),
-            );
-            ui.label(
-                RichText::new(view_label)
-                    .size(TextSize::SM)
-                    .color(p.text_dim),
-            );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -758,7 +721,11 @@ impl NightRunApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::P)) {
-            self.quick_open = Some(QuickOpen::default());
+            if self.quick_open.is_some() {
+                self.quick_open = None;
+            } else {
+                self.open_launcher(ctx);
+            }
             return;
         }
 
@@ -1036,8 +1003,8 @@ impl NightRunApp {
                     self.open_group_rescan(ctx, group, &ids);
                 }
                 ServicesAction::Edit(id) => {
-                    if let Some(svc) = self.services.iter().find(|s| s.id == id) {
-                        self.service_dialog = Some(ServiceDialog::from_config(svc));
+                    if let Some(svc) = self.service_config(&id) {
+                        self.service_dialog = Some(ServiceDialog::from_config(&svc));
                     }
                 }
                 ServicesAction::Duplicate(id) => {
@@ -1121,7 +1088,7 @@ impl NightRunApp {
                     }
                 }
                 ServicesAction::Start(id) => {
-                    if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
+                    if let Some(svc) = self.service_config(&id) {
                         let res = self.service_mgr.lock().unwrap().start_or_reuse_run(&svc, &self.snapshot);
                         match res {
                             Ok(run_id) => {
@@ -1136,7 +1103,7 @@ impl NightRunApp {
                     }
                 }
                 ServicesAction::StartRun(id) => {
-                    if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
+                    if let Some(svc) = self.service_config(&id) {
                         let res = self.service_mgr.lock().unwrap().start_new_run(&svc);
                         match res {
                             Ok(run_id) => {
@@ -1155,7 +1122,7 @@ impl NightRunApp {
                     self.toast(false, "Service stopped.");
                 }
                 ServicesAction::Restart(id) => {
-                    if let Some(svc) = self.services.iter().find(|s| s.id == id).cloned() {
+                    if let Some(svc) = self.service_config(&id) {
                         let res = self.service_mgr.lock().unwrap().restart_latest_run(&svc, &self.snapshot);
                         match res {
                             Ok(run_id) => {
@@ -1180,7 +1147,7 @@ impl NightRunApp {
                         .run(run_id)
                         .map(|r| r.service_id.clone());
                     if let Some(svc_id) = svc_id
-                        && let Some(svc) = self.services.iter().find(|s| s.id == svc_id).cloned()
+                        && let Some(svc) = self.service_config(&svc_id)
                     {
                         let res = self.service_mgr.lock().unwrap().restart_run(run_id, &svc, &self.snapshot);
                         match res {
@@ -1679,20 +1646,50 @@ impl NightRunApp {
             }
         }
 
-        // Quick Open
+        // Launcher (Ctrl+P)
+        self.launcher.poll();
         if let Some(mut qo) = self.quick_open.take() {
-            match quick_open::show(ctx, &mut qo, &self.snapshot, &self.services) {
+            let running: HashSet<String> = self
+                .service_mgr
+                .lock()
+                .map(|m| {
+                    m.runs
+                        .iter()
+                        .filter(|r| r.is_active())
+                        .map(|r| r.service_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            match quick_open::show(
+                ctx,
+                &mut qo,
+                &self.launcher,
+                &self.snapshot,
+                &self.services,
+                &running,
+            ) {
                 Some(QuickPick::Close) => {}
                 Some(QuickPick::Port(key)) => {
                     self.open_ports_tab();
                     self.selected_key = Some(key);
                     self.settings.show_inspector = true;
                 }
-                Some(QuickPick::Service(id)) => {
-                    self.active_view = ActiveView::Services;
-                    self.services_ui.ports_tab_active = false;
-                    self.services_ui.ram_tab_active = false;
-                    self.services_ui.selected_id = Some(id);
+                Some(QuickPick::Service { id, new_tab }) => {
+                    self.launcher.remember(quick_open::service_recent_key(&id));
+                    if let Some(cfg) = self.service_config(&id) {
+                        self.launch(cfg, new_tab);
+                    }
+                }
+                Some(QuickPick::Script { entry, new_tab }) => {
+                    self.launcher
+                        .remember(quick_open::script_recent_key(&entry.key()));
+                    self.launch(entry.to_service_config(), new_tab);
+                }
+                Some(QuickPick::OpenFolder(path)) => open_in_explorer(&path),
+                Some(QuickPick::Save(entry)) => {
+                    let mut cfg = entry.to_service_config();
+                    cfg.id = new_id("svc");
+                    self.service_dialog = Some(ServiceDialog::from_config(&cfg));
                 }
                 None => self.quick_open = Some(qo),
             }
@@ -1952,6 +1949,49 @@ impl NightRunApp {
         }
     }
 
+    fn open_launcher(&mut self, ctx: &egui::Context) {
+        self.launcher.refresh(ctx, &self.services);
+        self.trigger_scan();
+        self.quick_open = Some(QuickOpen::default());
+    }
+
+    fn service_config(&self, id: &str) -> Option<DevServiceConfig> {
+        self.service_mgr.lock().ok()?.config_for(&self.services, id)
+    }
+
+    /// Run `cfg` and show its tab. An already running one is only brought up,
+    /// unless a new tab is asked for.
+    fn launch(&mut self, cfg: DevServiceConfig, new_tab: bool) {
+        let res = {
+            let mut mgr = self.service_mgr.lock().unwrap();
+            let live = mgr
+                .latest_run_for_service(&cfg.id)
+                .filter(|r| r.is_active())
+                .map(|r| r.run_id);
+            match live {
+                Some(run_id) if !new_tab => Ok((run_id, false)),
+                _ if new_tab => mgr.start_new_run(&cfg).map(|id| (id, true)),
+                _ => mgr
+                    .start_or_reuse_run(&cfg, &self.snapshot)
+                    .map(|id| (id, true)),
+            }
+        };
+        match res {
+            Ok((run_id, started)) => {
+                self.active_view = ActiveView::Services;
+                self.theme_browser.open = false;
+                self.services_ui.active_run_id = Some(run_id);
+                self.services_ui.selected_id = Some(cfg.id);
+                self.services_ui.ports_tab_active = false;
+                self.services_ui.ram_tab_active = false;
+                if started {
+                    self.toast(false, format!("Started '{}'.", cfg.name));
+                }
+            }
+            Err(e) => self.toast(true, e),
+        }
+    }
+
     fn run_command(&mut self, action: CommandAction, ctx: &egui::Context) {
         match action {
             CommandAction::Refresh => self.trigger_scan(),
@@ -1992,7 +2032,7 @@ impl NightRunApp {
                 self.settings.show_inspector = !self.settings.show_inspector;
                 self.settings.save();
             }
-            CommandAction::QuickOpen => self.quick_open = Some(QuickOpen::default()),
+            CommandAction::QuickOpen => self.open_launcher(ctx),
             CommandAction::AddDevService => self.service_dialog = Some(ServiceDialog::new_empty()),
             CommandAction::ImportFolder => self.open_import_folder_picker(ctx),
             CommandAction::QuickRefresh => self.start_quick_scan(ctx, false),
@@ -2293,11 +2333,21 @@ impl NightRunApp {
             return;
         }
 
-        let mut pending = Vec::new();
+        let pending = self
+            .auto_hud
+            .shared
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.pending_actions))
+            .unwrap_or_default();
+        if !pending.is_empty() {
+            self.handle_mini_hud_actions(ctx, pending, true);
+        }
+
         let initial_visible = if let Ok(mut s) = self.auto_hud.shared.lock() {
             s.snapshot = self.snapshot.clone();
             s.services = self.services.clone();
             s.pinned_ports = self.filter.pinned_ports.clone();
+            s.hidden_services = self.settings.hud_hidden_services.clone();
             s.group_meta = self.services_ui.view.group_meta.clone();
             let (running_count, run_count) = self
                 .service_mgr
@@ -2309,15 +2359,10 @@ impl NightRunApp {
             if run_count == 0 {
                 s.visible = false;
             }
-            std::mem::swap(&mut pending, &mut s.pending_actions);
             s.visible
         } else {
             false
         };
-
-        if !pending.is_empty() {
-            self.handle_mini_hud_actions(ctx, pending, true);
-        }
 
         let hud_id = crate::auto_hud::auto_hud_viewport_id();
         let mut builder = egui::ViewportBuilder::default()
@@ -2387,6 +2432,7 @@ impl NightRunApp {
                     snapshot,
                     services,
                     pinned_ports,
+                    hidden_services,
                     group_meta,
                     service_mgr,
                     scan_tx,
@@ -2410,6 +2456,7 @@ impl NightRunApp {
                                 &*mgr,
                                 pinned_ports,
                                 group_meta,
+                                hidden_services,
                                 &mut local_actions,
                             );
                         });
@@ -2417,8 +2464,8 @@ impl NightRunApp {
                     for act in &local_actions {
                         match act {
                             MiniHudAction::StartRun { run_id, service_id } => {
-                                if let Some(cfg) = services.iter().find(|c| c.id == *service_id) {
-                                    let _ = mgr.restart_run(*run_id, cfg, snapshot);
+                                if let Some(cfg) = mgr.config_for(services, service_id) {
+                                    let _ = mgr.restart_run(*run_id, &cfg, snapshot);
                                     burst_dur = Some(std::time::Duration::from_secs(12));
                                     acted = true;
                                 }
@@ -2434,8 +2481,8 @@ impl NightRunApp {
                                 acted = true;
                             }
                             MiniHudAction::RestartRun { run_id, service_id } => {
-                                if let Some(cfg) = services.iter().find(|c| c.id == *service_id) {
-                                    let _ = mgr.restart_run(*run_id, cfg, snapshot);
+                                if let Some(cfg) = mgr.config_for(services, service_id) {
+                                    let _ = mgr.restart_run(*run_id, &cfg, snapshot);
                                     burst_dur = Some(std::time::Duration::from_secs(12));
                                     acted = true;
                                 }
@@ -2446,6 +2493,15 @@ impl NightRunApp {
                             }
                             MiniHudAction::OpenBrowser(url) => {
                                 hud_ctx.open_url(egui::OpenUrl::new_tab(url));
+                            }
+                            MiniHudAction::SetCollapsedHidden { service_id, hidden } => {
+                                // Apply to the HUD now; the root window persists it.
+                                if *hidden {
+                                    hidden_services.insert(service_id.clone());
+                                } else {
+                                    hidden_services.remove(service_id);
+                                }
+                                acted = true;
                             }
                             MiniHudAction::ExitMiniHud | MiniHudAction::OpenRun { .. } => {}
                         }
@@ -2483,6 +2539,9 @@ impl NightRunApp {
                             should_restore_root = true;
                             s.pending_actions
                                 .push(MiniHudAction::OpenRun { run_id, service_id });
+                        }
+                        act @ MiniHudAction::SetCollapsedHidden { .. } => {
+                            s.pending_actions.push(act);
                         }
                         _ => {}
                     }
@@ -2539,7 +2598,7 @@ impl NightRunApp {
                     }
                 }
                 MiniHudAction::StartRun { run_id, service_id } => {
-                    if let Some(cfg) = self.services.iter().find(|s| s.id == service_id).cloned() {
+                    if let Some(cfg) = self.service_config(&service_id) {
                         let res = self
                             .service_mgr
                             .lock()
@@ -2589,7 +2648,7 @@ impl NightRunApp {
                     self.trigger_scan_burst(Duration::from_millis(1200));
                 }
                 MiniHudAction::RestartRun { run_id, service_id } => {
-                    if let Some(cfg) = self.services.iter().find(|s| s.id == service_id).cloned() {
+                    if let Some(cfg) = self.service_config(&service_id) {
                         let res = self
                             .service_mgr
                             .lock()
@@ -2613,6 +2672,15 @@ impl NightRunApp {
                 }
                 MiniHudAction::OpenBrowser(url) => {
                     ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+                MiniHudAction::SetCollapsedHidden { service_id, hidden } => {
+                    if hidden {
+                        self.settings.hud_hidden_services.insert(service_id);
+                    } else {
+                        self.settings.hud_hidden_services.remove(&service_id);
+                    }
+                    self.settings.save();
+                    ctx.request_repaint();
                 }
             }
         }

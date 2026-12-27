@@ -30,6 +30,8 @@ pub struct AppSettings {
     pub mini_hud_mode: bool,
     pub auto_mini_hud: bool,
     pub mini_hud_always_on_top: bool,
+    /// Services (by id) left out of the collapsed Mini-HUD.
+    pub hud_hidden_services: HashSet<String>,
     pub pinned_ports: HashSet<u16>,
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
@@ -59,6 +61,7 @@ impl Default for AppSettings {
             mini_hud_mode: false,
             auto_mini_hud: true,
             mini_hud_always_on_top: true,
+            hud_hidden_services: HashSet::new(),
             pinned_ports,
             window_size: None,
             window_pos: None,

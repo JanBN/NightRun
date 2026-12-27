@@ -91,6 +91,15 @@ fn workspace_roots(by_dir: &HashMap<String, Vec<&DevServiceConfig>>) -> Vec<Path
         .collect()
 }
 
+/// Folders that hold several of the configured projects.
+pub(crate) fn workspaces_of(services: &[DevServiceConfig]) -> Vec<PathBuf> {
+    let mut by_dir: HashMap<String, Vec<&DevServiceConfig>> = HashMap::new();
+    for svc in services {
+        by_dir.entry(norm_dir(&svc.working_dir)).or_default().push(svc);
+    }
+    workspace_roots(&by_dir)
+}
+
 fn most_common<'a>(values: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for v in values {
