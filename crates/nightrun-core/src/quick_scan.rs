@@ -100,6 +100,50 @@ pub(crate) fn workspaces_of(services: &[DevServiceConfig]) -> Vec<PathBuf> {
     workspace_roots(&by_dir)
 }
 
+/// Folders to scan when rescanning `group`, whose services live in `dirs`. Besides
+/// those, the parent folder the group stands for is scanned, so new project folders
+/// are found too: a parent named like the group, or a workspace holding several of
+/// the group's projects. Folders nested inside another result are left out.
+pub fn rescan_roots(services: &[DevServiceConfig], group: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let group = normalize_group_path(group);
+    let leaf = group.rsplit(" / ").next().unwrap_or_default();
+    let key = |p: &Path| norm_dir(&p.display().to_string());
+
+    let mut roots = dirs.to_vec();
+    for dir in dirs {
+        let named = dir.ancestors().find(|a| {
+            // Never a drive root.
+            a.components().count() >= 3
+                && a.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(leaf))
+        });
+        roots.extend(named.map(Path::to_path_buf));
+    }
+    for workspace in workspaces_of(services) {
+        let ws_key = key(&workspace);
+        let projects: HashSet<String> = dirs
+            .iter()
+            .filter_map(|d| {
+                let dir = key(d);
+                let rest = dir.strip_prefix(&ws_key)?.strip_prefix('\\')?;
+                rest.split('\\').next().map(str::to_string)
+            })
+            .collect();
+        if projects.len() >= 2 {
+            roots.push(workspace);
+        }
+    }
+
+    let keys: Vec<String> = roots.iter().map(|r| key(r)).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    roots
+        .into_iter()
+        .zip(&keys)
+        .filter(|(_, k)| !keys.iter().any(|o| is_inside(k, o)) && seen.insert(k))
+        .map(|(root, _)| root)
+        .collect()
+}
+
 fn most_common<'a>(values: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for v in values {
@@ -338,6 +382,18 @@ mod tests {
             color: ServiceColor::Purple,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn rescan_covers_the_parent_folder_of_the_group() {
+        let root = std::env::temp_dir().join("nightrun_rescan_roots").join("WS");
+        let dirs = vec![root.join("a"), root.join("b").join("web")];
+        // A parent named like the group.
+        assert_eq!(rescan_roots(&[], "x / ws", &dirs), vec![root.clone()]);
+        // A single project does not pull in its siblings.
+        assert_eq!(rescan_roots(&[], "a", &dirs[..1]), dirs[..1].to_vec());
+        // No matching name and no workspace: only the known folders.
+        assert_eq!(rescan_roots(&[], "other", &dirs), dirs);
     }
 
     #[test]

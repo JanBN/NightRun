@@ -2288,12 +2288,7 @@ impl NightRunApp {
                 dirs.push(path);
             }
         }
-        // Drop folders nested inside another scanned folder (the scan is recursive).
-        let roots: Vec<std::path::PathBuf> = dirs
-            .iter()
-            .filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o)))
-            .cloned()
-            .collect();
+        let roots = nightrun_core::quick_scan::rescan_roots(&self.services, &group, &dirs);
         if roots.is_empty() {
             self.toast(true, format!("Group '{group}' has no existing working folders to scan."));
             return;

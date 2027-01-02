@@ -85,7 +85,7 @@ impl ImportDialog {
                 .map(|g| g.trim().to_ascii_lowercase())
                 .collect(),
             existing_services: existing_services.to_vec(),
-            strategy: GroupStrategy::Smart,
+            strategy: GroupStrategy::ByFolder,
             single_group_name: root_name,
             group_colors: HashMap::new(),
             collapsed_groups: HashSet::new(),
@@ -100,7 +100,8 @@ impl ImportDialog {
         }
     }
 
-    /// Rescan an existing group's folders; only new items are shown and go into `group`.
+    /// Rescan an existing group's folders; only new items are shown. "Single Group"
+    /// adds them into `group`.
     pub fn start_rescan(
         ctx: &egui::Context,
         paths: Vec<PathBuf>,
@@ -110,7 +111,6 @@ impl ImportDialog {
         color: ServiceColor,
     ) -> Self {
         let mut dlg = Self::start_scan(ctx, paths, existing_services, existing_groups);
-        dlg.strategy = GroupStrategy::Single;
         dlg.single_group_name = group.clone();
         dlg.hide_duplicates = true;
         dlg.apply_group_meta = false;
@@ -123,15 +123,13 @@ impl ImportDialog {
             && let Ok(mut report) = rx.try_recv()
         {
             report.mark_duplicates(&self.existing_services);
-            if let Some((group, color)) = self.rescan_group.clone() {
-                report.apply_strategy(GroupStrategy::Single, &group);
-                self.sync_group_colors(&report);
-                self.group_colors.insert(group, color);
-            } else {
-                if !report.primary_root_name.trim().is_empty() {
-                    self.single_group_name = report.primary_root_name.clone();
-                }
-                self.sync_group_colors(&report);
+            if self.rescan_group.is_none() && !report.primary_root_name.trim().is_empty() {
+                self.single_group_name = report.primary_root_name.clone();
+            }
+            report.apply_strategy(self.strategy, &self.single_group_name);
+            self.sync_group_colors(&report);
+            if let Some((group, color)) = &self.rescan_group {
+                self.group_colors.insert(group.clone(), *color);
             }
             self.report = Some(report);
             self.scan_rx = None;
@@ -460,6 +458,23 @@ pub fn show_import_dialog(
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.checkbox(&mut dlg.hide_duplicates, "Hide existing");
+                                ui.add_space(8.0);
+                                if ui
+                                    .small_button("Collapse all")
+                                    .pointer()
+                                    .on_hover_text("Fold all groups")
+                                    .clicked()
+                                {
+                                    dlg.collapsed_groups = dlg.all_group_names().into_iter().collect();
+                                }
+                                if ui
+                                    .small_button("Expand all")
+                                    .pointer()
+                                    .on_hover_text("Unfold all groups")
+                                    .clicked()
+                                {
+                                    dlg.collapsed_groups.clear();
+                                }
                             });
                         });
 
